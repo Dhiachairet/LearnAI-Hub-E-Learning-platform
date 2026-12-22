@@ -1,309 +1,240 @@
+import { Types } from 'mongoose';
 import { NextResponse } from 'next/server';
+import bcrypt from 'bcryptjs';
 import connectDB from '@/app/lib/db';
-
-// Mock data - in production, you'll use your actual User model
-let mockUsers = [
-  {
-    _id: '1',
-    name: 'John Smith',
-    email: 'john.smith@example.com',
-    role: 'student',
-    createdAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
-    coursesEnrolled: 5
-  },
-  {
-    _id: '2',
-    name: 'Sarah Johnson',
-    email: 'sarah.j@example.com',
-    role: 'instructor',
-    createdAt: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(),
-    coursesCreated: 3
-  },
-  {
-    _id: '3',
-    name: 'Mike Chen',
-    email: 'mike.chen@example.com',
-    role: 'admin',
-    createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
-  }
-];
-
-const mockStats = {
-  totalUsers: 2458,
-  students: 1890,
-  instructors: 48,
-  admins: 3,
-};
+import { requireAdmin } from '../_lib/guard';
+import User from '@/app/model/User';
+import Course from '@/app/model/Course';
+import Enrollment from '@/app/model/Enrollment';
+import QuizAttempt from '@/app/model/QuizAttempt';
+import Chat from '@/app/model/Chat';
+import {
+  dbError,
+  escapeRegex,
+  fail,
+  isNonEmptyString,
+  normaliseEmail,
+  parseObjectId,
+  readJson,
+  revalidateCatalogue,
+} from '../_lib/respond';
 
 export const dynamic = 'force-dynamic';
 
-// GET - Fetch all users
-export async function GET() {
+const ROLES = ['student', 'instructor', 'admin'] as const;
+type AssignableRole = (typeof ROLES)[number];
+const isRole = (value: unknown): value is AssignableRole =>
+  typeof value === 'string' && (ROLES as readonly string[]).includes(value);
+
+const MIN_PASSWORD = 8;
+const MAX_NAME = 120;
+const DUPLICATE_EMAIL = 'A user with this email already exists';
+
+// Only these fields ever leave the server — never the password hash.
+const PUBLIC_FIELDS = 'name email role image createdAt';
+
+type LeanUser = { _id: unknown; name?: string; email?: string; role?: string; image?: string; createdAt?: Date };
+
+function toPublicUser(user: LeanUser, extra: { coursesCreated?: number; coursesEnrolled?: number } = {}) {
+  return {
+    _id: String(user._id),
+    name: user.name ?? '',
+    email: user.email ?? '',
+    role: user.role ?? '',
+    image: user.image,
+    createdAt: user.createdAt,
+    ...extra,
+  };
+}
+
+async function emailTaken(email: string, exceptId?: string) {
+  const filter: Record<string, unknown> = { email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' } };
+  if (exceptId) filter._id = { $ne: exceptId };
+  return Boolean(await User.exists(filter));
+}
+
+// GET — every user with real per-user counts, plus role totals.
+export async function GET(request: Request) {
+  const auth = await requireAdmin(request);
+  if (auth.error) return auth.error;
+
   try {
     await connectDB();
-    console.log('Database connected for users API');
 
-    // Try to use real User model if it exists
-    try {
-      const User = require('@/app/model/User').default;
-      if (User) {
-        const users = await User.find()
-          .select('name email role createdAt')
-          .sort({ createdAt: -1 })
-          .lean();
+    const courseIds = await Course.distinct('_id');
+    const [users, owned, enrolled, pendingApprovals] = await Promise.all([
+      User.find().select(PUBLIC_FIELDS).sort({ createdAt: -1 }).lean<LeanUser[]>(),
+      Course.aggregate<{ _id: unknown; count: number }>([{ $group: { _id: '$instructor', count: { $sum: 1 } } }]),
+      Enrollment.aggregate<{ _id: unknown; count: number }>([
+        { $match: { course: { $in: courseIds } } },
+        { $group: { _id: '$student', count: { $sum: 1 } } },
+      ]),
+      Course.countDocuments({ status: 'pending' }),
+    ]);
 
-        const [totalUsers, students, instructors, admins] = await Promise.all([
-          User.countDocuments(),
-          User.countDocuments({ role: 'student' }),
-          User.countDocuments({ role: 'instructor' }),
-          User.countDocuments({ role: 'admin' }),
-        ]);
+    const ownedBy = new Map(owned.map((row) => [String(row._id), row.count]));
+    const enrolledBy = new Map(enrolled.map((row) => [String(row._id), row.count]));
 
-        const stats = {
-          totalUsers,
-          students,
-          instructors,
-          admins,
-        };
-
-        console.log('Successfully loaded real users data');
-        return NextResponse.json({
-          users,
-          stats
-        });
-      }
-    } catch (modelError) {
-      console.log('User model not available, using mock data');
+    const stats = { totalUsers: users.length, students: 0, instructors: 0, admins: 0, unassigned: 0 };
+    for (const user of users) {
+      if (user.role === 'student') stats.students += 1;
+      else if (user.role === 'instructor') stats.instructors += 1;
+      else if (user.role === 'admin') stats.admins += 1;
+      else stats.unassigned += 1;
     }
 
-    // Fallback to mock data
-    console.log('Using mock users data');
     return NextResponse.json({
-      users: mockUsers,
-      stats: mockStats
+      success: true,
+      users: users.map((user) =>
+        toPublicUser(user, {
+          coursesCreated: ownedBy.get(String(user._id)) ?? 0,
+          coursesEnrolled: enrolledBy.get(String(user._id)) ?? 0,
+        }),
+      ),
+      stats,
+      pendingApprovals,
     });
-
   } catch (error) {
-    console.error('Users API error:', error);
-    
-    // Fallback to mock data on error
-    return NextResponse.json({
-      users: mockUsers,
-      stats: mockStats
-    });
+    return dbError(error, 'Could not load users', 'Admin users GET');
   }
 }
 
-// POST - Create new user
+// POST — create an account with an explicit role and password.
 export async function POST(request: Request) {
+  const auth = await requireAdmin(request);
+  if (auth.error) return auth.error;
+
+  const body = await readJson(request);
+  if (!body) return fail(400, 'Invalid request body');
+
+  const name = isNonEmptyString(body.name) ? body.name.trim() : '';
+  const email = normaliseEmail(body.email);
+  const { role, password } = body;
+
+  if (!name || name.length > MAX_NAME) return fail(400, 'Please enter a name (up to 120 characters)');
+  if (!email) return fail(400, 'Please enter a valid email address');
+  if (!isRole(role)) return fail(400, 'Role must be student, instructor or admin');
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD || password.length > 200) {
+    return fail(400, `Password must be at least ${MIN_PASSWORD} characters`);
+  }
+
   try {
     await connectDB();
-    const body = await request.json();
-    const { name, email, role, password } = body;
 
-    console.log('Creating new user:', { name, email, role });
+    if (await emailTaken(email)) return fail(409, DUPLICATE_EMAIL);
 
-    // Validate required fields
-    if (!name || !email || !role) {
-      return NextResponse.json(
-        { error: 'Name, email, and role are required' },
-        { status: 400 }
-      );
-    }
-
-    // Try to use real User model if it exists
-    try {
-      const User = require('@/app/model/User').default;
-      if (User) {
-        // Check if user already exists
-        const existingUser = await User.findOne({ email });
-        if (existingUser) {
-          return NextResponse.json(
-            { error: 'User with this email already exists' },
-            { status: 400 }
-          );
-        }
-
-        // Create new user
-        const newUser = new User({
-          name,
-          email,
-          role,
-          password: password || 'defaultPassword123', // In real app, hash this password
-          createdAt: new Date(),
-        });
-
-        await newUser.save();
-
-        return NextResponse.json({
-          message: 'User created successfully',
-          user: {
-            _id: newUser._id,
-            name: newUser.name,
-            email: newUser.email,
-            role: newUser.role,
-            createdAt: newUser.createdAt,
-          }
-        });
-      }
-    } catch (modelError) {
-      console.log('User model not available, using mock data');
-    }
-
-    // Fallback to mock data creation
-    const newUser = {
-      _id: Date.now().toString(),
+    const user = await User.create({
       name,
       email,
       role,
-      createdAt: new Date().toISOString(),
-    };
-
-    mockUsers.unshift(newUser); // Add to beginning of array
-
-    return NextResponse.json({
-      message: 'User created successfully',
-      user: newUser
+      // Hashed here so the model's pre-save hook never stores it as given.
+      password: await bcrypt.hash(password, 10),
     });
 
-  } catch (error) {
-    console.error('Create user error:', error);
     return NextResponse.json(
-      { error: 'Failed to create user' },
-      { status: 500 }
+      {
+        success: true,
+        message: 'User created',
+        user: toPublicUser(user.toObject() as LeanUser),
+      },
+      { status: 201 },
     );
+  } catch (error) {
+    return dbError(error, 'Could not create the user', 'Admin users POST', DUPLICATE_EMAIL);
   }
 }
 
-// PUT - Update user
+// PUT — update name, email and/or role. Admins can't change their own role.
 export async function PUT(request: Request) {
+  const auth = await requireAdmin(request);
+  if (auth.error) return auth.error;
+
+  const body = await readJson(request);
+  if (!body) return fail(400, 'Invalid request body');
+
+  const id = parseObjectId(body.id);
+  if (!id) return fail(400, 'A valid user id is required');
+
+  const update: Record<string, unknown> = {};
+
+  if (body.name !== undefined) {
+    if (!isNonEmptyString(body.name) || body.name.trim().length > MAX_NAME) {
+      return fail(400, 'Please enter a name (up to 120 characters)');
+    }
+    update.name = body.name.trim();
+  }
+
+  if (body.email !== undefined) {
+    const email = normaliseEmail(body.email);
+    if (!email) return fail(400, 'Please enter a valid email address');
+    update.email = email;
+  }
+
+  if (body.role !== undefined) {
+    if (!isRole(body.role)) return fail(400, 'Role must be student, instructor or admin');
+    if (id === auth.user.id && body.role !== 'admin') {
+      return fail(403, "You can't remove your own admin access");
+    }
+    update.role = body.role;
+  }
+
+  if (Object.keys(update).length === 0) return fail(400, 'Nothing to update');
+
   try {
     await connectDB();
-    const body = await request.json();
-    const { id, name, email, role } = body;
 
-    console.log('Updating user:', { id, name, email, role });
-
-    if (!id) {
-      return NextResponse.json(
-        { error: 'User ID is required' },
-        { status: 400 }
-      );
+    if (typeof update.email === 'string' && (await emailTaken(update.email, id))) {
+      return fail(409, DUPLICATE_EMAIL);
     }
 
-    // Try to use real User model if it exists
-    try {
-      const User = require('@/app/model/User').default;
-      if (User) {
-        const updatedUser = await User.findByIdAndUpdate(
-          id,
-          { name, email, role, updatedAt: new Date() },
-          { new: true }
-        ).select('name email role createdAt');
+    const user = await User.findByIdAndUpdate(id, update, { new: true, runValidators: true })
+      .select(PUBLIC_FIELDS)
+      .lean<LeanUser>();
 
-        if (!updatedUser) {
-          return NextResponse.json(
-            { error: 'User not found' },
-            { status: 404 }
-          );
-        }
+    if (!user) return fail(404, 'User not found');
 
-        return NextResponse.json({
-          message: 'User updated successfully',
-          user: updatedUser
-        });
-      }
-    } catch (modelError) {
-      console.log('User model not available, using mock data');
-    }
-
-    // Fallback to mock data update
-    const userIndex = mockUsers.findIndex(user => user._id === id);
-    if (userIndex === -1) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
-    }
-
-    mockUsers[userIndex] = {
-      ...mockUsers[userIndex],
-      name,
-      email,
-      role,
-    };
-
-    return NextResponse.json({
-      message: 'User updated successfully',
-      user: mockUsers[userIndex]
-    });
-
+    return NextResponse.json({ success: true, message: 'User updated', user: toPublicUser(user) });
   } catch (error) {
-    console.error('Update user error:', error);
-    return NextResponse.json(
-      { error: 'Failed to update user' },
-      { status: 500 }
-    );
+    return dbError(error, 'Could not update the user', 'Admin users PUT', DUPLICATE_EMAIL);
   }
 }
 
-// DELETE - Delete user
+// DELETE ?id= — removes the user and their learning data. Refuses (409) while
+// they still own courses, and admins can't delete themselves.
 export async function DELETE(request: Request) {
+  const auth = await requireAdmin(request);
+  if (auth.error) return auth.error;
+
+  const id = parseObjectId(new URL(request.url).searchParams.get('id'));
+  if (!id) return fail(400, 'A valid user id is required');
+  if (id === auth.user.id) return fail(403, "You can't delete your own account");
+
   try {
     await connectDB();
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get('id');
 
-    console.log('Deleting user:', id);
+    const user = await User.findById(id).select('name role').lean<LeanUser>();
+    if (!user) return fail(404, 'User not found');
 
-    if (!id) {
-      return NextResponse.json(
-        { error: 'User ID is required' },
-        { status: 400 }
-      );
+    const ownedCourses = await Course.countDocuments({ instructor: id });
+    if (ownedCourses > 0) {
+      const who = user.name || 'This user';
+      const noun = ownedCourses === 1 ? 'course' : 'courses';
+      return fail(409, `${who} still owns ${ownedCourses} ${noun}. Delete their courses first, or change their role.`);
     }
 
-    // Try to use real User model if it exists
-    try {
-      const User = require('@/app/model/User').default;
-      if (User) {
-        const deletedUser = await User.findByIdAndDelete(id);
-        
-        if (!deletedUser) {
-          return NextResponse.json(
-            { error: 'User not found' },
-            { status: 404 }
-          );
-        }
+    const userId = new Types.ObjectId(id);
+    await Promise.all([
+      Enrollment.deleteMany({ student: userId }),
+      QuizAttempt.deleteMany({ studentId: userId }),
+      Chat.deleteMany({ userId }),
+      Course.updateMany({ students: userId }, { $pull: { students: userId } }),
+    ]);
+    await User.deleteOne({ _id: id });
 
-        return NextResponse.json({
-          message: 'User deleted successfully'
-        });
-      }
-    } catch (modelError) {
-      console.log('User model not available, using mock data');
-    }
+    revalidateCatalogue();
 
-    // Fallback to mock data deletion
-    const userIndex = mockUsers.findIndex(user => user._id === id);
-    if (userIndex === -1) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
-    }
-
-    mockUsers.splice(userIndex, 1);
-
-    return NextResponse.json({
-      message: 'User deleted successfully'
-    });
-
+    return NextResponse.json({ success: true, message: 'User deleted' });
   } catch (error) {
-    console.error('Delete user error:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete user' },
-      { status: 500 }
-    );
+    return dbError(error, 'Could not delete the user', 'Admin users DELETE');
   }
 }
