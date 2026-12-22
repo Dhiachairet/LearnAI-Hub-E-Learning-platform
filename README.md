@@ -139,16 +139,6 @@ It creates the admin, or promotes an existing user with that email and sets thei
 
 > **Older deployments:** earlier versions exposed a public `/createadmin` URL that created `admin@learnaihub.com` with the password `admin`. If that account exists in your database, run the script above with that email and a strong password, or create your own admin and delete `admin@learnaihub.com` from **Admin → Users**.
 
-## Deploying to Vercel
-
-1. Import the repository in Vercel. It detects Next.js automatically.
-2. Under **Settings → Environment Variables**, add the variables above for Production (and Preview if you use it) **before** the first build. `NEXT_PUBLIC_GOOGLE_CLIENT_ID` is built into the client bundle, so changing it later needs a redeploy.
-3. Under **Storage**, create a **public** Blob store and connect it to the project, so instructors can upload thumbnails and PDFs. Vercel's filesystem is read-only, so local uploads only work in development.
-4. In MongoDB Atlas → **Network Access**, allow connections from Vercel (`0.0.0.0/0`, or Vercel's Atlas integration).
-5. For Google sign-in, add `https://<your-domain>/api/auth/google/callback` (and `http://localhost:3000/api/auth/google/callback` for local development) under **Authorized redirect URIs** in the Google Cloud console.
-
-The home page is regenerated every 60 seconds (ISR), and course changes made by instructors or admins refresh it right away.
-
 ## Project structure
 
 ```
