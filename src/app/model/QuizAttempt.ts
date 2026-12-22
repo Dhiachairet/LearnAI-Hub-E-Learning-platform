@@ -13,7 +13,8 @@ const QuizAttemptSchema = new mongoose.Schema({
   },
   answers: [{
     questionIndex: { type: Number, required: true },
-    selectedAnswer: { type: Number, required: true },
+    // Index of the chosen option (0-based); -1 only for an unanswered question.
+    selectedAnswer: { type: Number, required: true, min: -1 },
     isCorrect: { type: Boolean, required: true }
   }],
   score: { type: Number, required: true },
@@ -21,5 +22,7 @@ const QuizAttemptSchema = new mongoose.Schema({
   passed: { type: Boolean, required: true },
   completedAt: { type: Date, default: Date.now }
 });
+
+QuizAttemptSchema.index({ studentId: 1, courseId: 1, completedAt: -1 });
 
 export default mongoose.models.QuizAttempt || mongoose.model('QuizAttempt', QuizAttemptSchema);

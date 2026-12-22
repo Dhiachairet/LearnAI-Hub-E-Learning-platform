@@ -1,20 +1,24 @@
+import { randomUUID } from 'crypto';
 import mongoose from 'mongoose';
 
 const CertificateSchema = new mongoose.Schema({
-  studentId: { 
-    type: mongoose.Schema.Types.ObjectId, 
-    ref: 'User', 
-    required: true 
+  studentId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+    index: true,
   },
-  courseId: { 
-    type: mongoose.Schema.Types.ObjectId, 
-    ref: 'Course', 
-    required: true 
+  courseId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Course',
+    required: true
   },
+  // One certificate per enrollment (createCertificate relies on this).
   enrollmentId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Enrollment',
-    required: true
+    required: true,
+    unique: true
   },
   certificateId: {
     type: String,
@@ -54,12 +58,9 @@ const CertificateSchema = new mongoose.Schema({
   }
 });
 
-// Generate certificate ID
-CertificateSchema.pre('save', function(next) {
+CertificateSchema.pre('validate', function (next) {
   if (!this.certificateId) {
-    const timestamp = Date.now().toString().slice(-8);
-    const random = Math.random().toString(36).substring(2, 6).toUpperCase();
-    this.certificateId = `CERT-${timestamp}-${random}`;
+    this.certificateId = `CERT-${new Date().getFullYear()}-${randomUUID().replace(/-/g, '').slice(0, 10).toUpperCase()}`;
   }
   next();
 });

@@ -14,7 +14,6 @@ const CourseSchema = new mongoose.Schema({
     title: { type: String, required: true },
     description: { type: String }
   }],
-  lessons: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Lesson' }],
   students: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
  quizzes: [{
   question: { type: String, required: true },
