@@ -1,430 +1,522 @@
 'use client';
 
-import { useState, useEffect, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useState, type ComponentType, type SVGProps } from 'react';
 import {
-  ChartBarIcon,
+  ArrowRightIcon,
+  ArrowUpRightIcon,
   BookOpenIcon,
-  UserGroupIcon,
-  AcademicCapIcon,
-  CogIcon,
-  Bars3Icon,
-  XMarkIcon,
+  CheckBadgeIcon,
+  ClockIcon,
+  GlobeAltIcon,
+  PencilSquareIcon,
+  PlusIcon,
+  UsersIcon,
 } from '@heroicons/react/24/outline';
+import DashboardShell from '../../components/DashboardShell';
+import { instructorNav } from '../../components/dashboard-nav';
+import { CourseThumb } from '../../components/CourseThumb';
+import {
+  Badge,
+  Button,
+  ButtonLink,
+  Eyebrow,
+  Notice,
+  PageHeader,
+  PageLoader,
+  Panel,
+  PanelHeader,
+  Skeleton,
+  StatStrip,
+  statusTone,
+  type StatItem,
+} from '../../components/ui';
+import { cn } from '../../lib/cn';
+import { authFetch, dashboardPathFor, logout, useSession } from '../../lib/session';
 
-interface DashboardStats {
- 
-  coursesPublished: number;
-  completionRate: number;
-  studentSatisfaction: number;
+type CourseStatus = 'draft' | 'pending' | 'approved' | 'rejected' | 'reported';
+
+interface InstructorCourse {
+  _id: string;
+  title: string;
+  category?: string;
+  level?: string;
+  status: CourseStatus | string;
+  thumbnail?: string;
+  studentsEnrolled?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
-function InstructorDashboardContent() {
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-  const [userName, setUserName] = useState('');
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [recentCourses, setRecentCourses] = useState<any[]>([]);
+interface InstructorStats {
+  totalCourses: number;
+  publishedCourses: number;
+  draftCourses: number;
+  pendingCourses: number;
+  rejectedCourses?: number;
+  reportedCourses?: number;
+  totalStudents: number;
+  uniqueStudents?: number;
+}
+
+const COURSES_HREF = '/dashboard/instructor/courses';
+const NEW_COURSE_HREF = '/dashboard/instructor/courses?new=1';
+const SIGN_IN_HREF = '/auth/signin?next=%2Fdashboard%2Finstructor';
+
+const STATUS_META: Record<CourseStatus, { label: string; bar: string }> = {
+  approved: { label: 'Published', bar: 'bg-success' },
+  pending: { label: 'In review', bar: 'bg-warning' },
+  draft: { label: 'Draft', bar: 'bg-line-strong' },
+  rejected: { label: 'Rejected', bar: 'bg-danger' },
+  reported: { label: 'Reported', bar: 'bg-ember' },
+};
+const STATUS_ORDER: CourseStatus[] = ['approved', 'pending', 'draft', 'rejected', 'reported'];
+
+const statusLabel = (status: string) =>
+  STATUS_META[status as CourseStatus]?.label ?? status.charAt(0).toUpperCase() + status.slice(1);
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+function greeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return 'Good morning';
+  if (hour < 18) return 'Good afternoon';
+  return 'Good evening';
+}
+
+/** Why rejected / reported courses need work. Neither status is shown in the public catalog. */
+function attentionText(rejected: number, reported: number) {
+  if (rejected && reported) {
+    return `${rejected} rejected and ${reported} reported, so they're out of the catalog for now.`;
+  }
+  if (rejected) {
+    return rejected === 1
+      ? "An admin didn't approve it, so it isn't in the catalog."
+      : "An admin didn't approve them, so they aren't in the catalog.";
+  }
+  return reported === 1
+    ? 'It was reported and is hidden from the catalog while an admin looks into it.'
+    : 'They were reported and are hidden from the catalog while an admin looks into them.';
+}
+
+function formatDate(value?: string) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) });
+}
+
+export default function InstructorOverviewPage() {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const { user, ready } = useSession();
+  // Same rule as RouteGuard and the courses page: the studio is for instructors.
+  const allowed = user?.role === 'instructor';
+
+  const [courses, setCourses] = useState<InstructorCourse[] | null>(null);
+  const [stats, setStats] = useState<InstructorStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<{ message: string; signIn?: boolean } | null>(null);
 
   useEffect(() => {
-    const initializeAuth = async () => {
-      const tokenFromUrl = searchParams.get('token');
-      
-      // If token comes from URL (Google OAuth), save it to localStorage
-      if (tokenFromUrl) {
-        localStorage.setItem('token', tokenFromUrl);
-        
-        // Remove token from URL without page reload
-        const newUrl = window.location.pathname;
-        window.history.replaceState({}, '', newUrl);
-      }
+    if (!ready) return;
+    if (!user) router.replace(SIGN_IN_HREF);
+    else if (!allowed) router.replace(dashboardPathFor(user.role));
+  }, [ready, user, allowed, router]);
 
-      // Check if user is actually an instructor
-      const token = localStorage.getItem('token');
-      
-      if (!token) {
-        router.push('/auth/signin');
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await authFetch('/dashboard/instructor/api/courses', { cache: 'no-store' });
+      if (res.status === 401) {
+        logout(SIGN_IN_HREF);
         return;
       }
-
-      try {
-        const payload = JSON.parse(atob(token.split('.')[1]));
-
-        // ✅ CRITICAL: Check if user has instructor role
-        if (payload.role !== 'instructor') {
-          router.push('/');
-          return;
-        }
-
-        // ✅ Save user name for display
-        setUserName(payload.name || 'Instructor');
-        
-        // Fetch real dashboard data
-        await fetchDashboardData(token);
-        setIsLoading(false);
-
-      } catch (error) {
-        console.error('Token decode error:', error);
-        localStorage.removeItem('token');
-        router.push('/auth/signin');
+      const data = await res.json().catch(() => null);
+      if (res.status === 403) {
+        // The token still says instructor but the account no longer is one.
+        setError({ message: data?.error || 'Your account no longer has instructor access.', signIn: true });
+        return;
       }
-    };
-
-    const fetchDashboardData = async (token: string) => {
-      try {
-        const response = await fetch('/dashboard/instructor/api/courses', {
-          headers: {
-            'Authorization': `Bearer ${token}`
-          }
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          
-          // Calculate stats from real data
-         
-          const coursesPublished = data.stats?.publishedCourses || 0;
-          const completionRate = 0; // You'll need to implement this based on your data
-          const studentSatisfaction = 4.9; // You'll need to implement this based on your data
-
-          setStats({
-           
-            coursesPublished,
-            completionRate,
-            studentSatisfaction
-          });
-
-          // Get recent courses (last 3)
-          setRecentCourses(data.courses?.slice(0, 3) || []);
-        }
-      } catch (error) {
-        console.error('Error fetching dashboard data:', error);
-        // Set default empty stats if API fails
-        setStats({
-         
-          coursesPublished: 0,
-          completionRate: 0,
-          studentSatisfaction: 0
-        });
-        setRecentCourses([]);
+      if (!res.ok || !Array.isArray(data?.courses)) {
+        setError({ message: data?.error || data?.message || 'We could not load your courses. Please try again.' });
+        return;
       }
-    };
+      setCourses(data.courses);
+      setStats(data.stats ?? null);
+    } catch {
+      setError({ message: 'Network error. Check your connection and try again.' });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-    initializeAuth();
-  }, [router, searchParams]);
+  useEffect(() => {
+    if (allowed) void load();
+  }, [allowed, load]);
 
-  const handleLogout = () => {
-    localStorage.removeItem('token');
-    router.push('/auth/signin');
-  };
-
-  const navigation = [
-    { name: 'Dashboard', href: '/dashboard/instructor', icon: ChartBarIcon, current: true },
-    { name: 'My Courses', href: '/dashboard/instructor/courses', icon: BookOpenIcon, current: false },
-    
-    
-  ];
-
-  const dashboardStats = [
-   
-    {
-      name: 'Courses Published',
-      value: stats?.coursesPublished.toString() || '0',
-      change: '+0',
-      icon: BookOpenIcon,
-      changeType: 'positive',
-    },
-    {
-      name: 'Completion Rate',
-      value: stats?.completionRate ? `${stats.completionRate}%` : '0%',
-      change: '+0%',
-      icon: ChartBarIcon,
-      changeType: 'positive',
-    },
-    {
-      name: 'Student Satisfaction',
-      value: stats?.studentSatisfaction ? `${stats.studentSatisfaction}/5` : '0/5',
-      change: '+0.0',
-      icon: AcademicCapIcon,
-      changeType: 'positive',
-    },
-  ];
-
-  // ✅ Show loading while checking authentication
-  if (isLoading) {
+  if (!ready || !user || !allowed) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="text-center">
-          <div className="text-lg font-semibold text-gray-900">Loading Dashboard...</div>
-          <div className="mt-2 text-sm text-gray-600">Checking your permissions</div>
-        </div>
+      <div className="min-h-screen bg-paper">
+        <PageLoader label="Opening your studio" />
       </div>
     );
   }
 
+  const firstName = user.name?.trim().split(/\s+/)[0] || 'there';
+
   return (
-    <div className="min-h-screen bg-gray-50">
-      {/* Mobile sidebar */}
-      {sidebarOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden">
-          <div className="fixed inset-0 bg-gray-900/80" onClick={() => setSidebarOpen(false)} />
-          <div className="fixed inset-y-0 left-0 w-80 bg-white shadow-xl">
-            <div className="flex items-center justify-between p-6 border-b border-gray-200">
-              <h1 className="text-2xl font-bold" style={{ color: '#667eea' }}>
-                LearnAI Hub
-              </h1>
-              <button onClick={() => setSidebarOpen(false)} className="p-2">
-                <XMarkIcon className="h-6 w-6 text-gray-500" />
-              </button>
-            </div>
-            <nav className="p-6 space-y-2">
-              {navigation.map((item) => (
-                <button
-                  key={item.name}
-                  onClick={() => {
-                    router.push(item.href);
-                    setSidebarOpen(false);
-                  }}
-                  className="flex items-center w-full p-3 text-gray-700 rounded-lg hover:bg-blue-50 hover:text-blue-600 transition-colors"
-                >
-                  <item.icon className="h-5 w-5 mr-3" />
-                  {item.name}
-                </button>
-              ))}
-            </nav>
-          </div>
-        </div>
+    <DashboardShell role="instructor" nav={instructorNav} userName={user.name} onLogout={() => logout()}>
+      <PageHeader
+        eyebrow="Studio"
+        title={
+          <>
+            {greeting()}, <em>{firstName}</em>
+          </>
+        }
+        description="Here is where your courses stand today."
+        actions={
+          // The first-course panel carries its own call to action.
+          courses?.length === 0 ? undefined : (
+            <ButtonLink href={NEW_COURSE_HREF} variant="accent" leading={<PlusIcon className="h-4 w-4" strokeWidth={2} />}>
+              New course
+            </ButtonLink>
+          )
+        }
+      />
+
+      {error && (
+        <Notice tone="danger" title={error.signIn ? 'Please sign in again' : 'Something went wrong'} className="mt-8">
+          <p>{error.message}</p>
+          {error.signIn ? (
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => logout(SIGN_IN_HREF)}>
+              Sign in again
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" className="mt-3" onClick={() => void load()}>
+              Try again
+            </Button>
+          )}
+        </Notice>
       )}
 
-      {/* Desktop sidebar */}
-      <div className="hidden lg:fixed lg:inset-y-0 lg:z-50 lg:flex lg:w-80 lg:flex-col">
-        <div className="flex grow flex-col gap-y-5 overflow-y-auto bg-gradient-to-b from-indigo-900 to-indigo-950 border-r border-indigo-800/50 px-6 pb-4 relative shadow-2xl">
-          <div className="absolute inset-0 bg-[url('/grid.svg')] opacity-5 pointer-events-none"></div>
-          
-          <div className="flex h-20 shrink-0 items-center relative z-10 border-b border-indigo-800/50 mb-2">
-            <h1 className="text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-300 to-purple-400 tracking-tight drop-shadow-sm">LearnAI Hub</h1>
-          </div>
-          
-          <nav className="flex flex-1 flex-col relative z-10">
-            <ul className="flex flex-1 flex-col gap-y-7">
-              <li>
-                <ul className="-mx-2 space-y-2">
-                  {navigation.map((item) => (
-                    <li key={item.name}>
-                      <button 
-                        onClick={() => router.push(item.href)} 
-                        className={`flex items-center w-full p-3.5 rounded-2xl transition-all duration-300 group font-semibold ${item.current ? "bg-indigo-600/40 text-white shadow-inner border border-indigo-500/30" : "text-indigo-200 hover:bg-indigo-800/30 hover:text-white hover:-translate-y-0.5"}`}
-                      >
-                        <item.icon className={`h-6 w-6 mr-3 transition-colors duration-300 ${item.current ? "text-indigo-300" : "text-indigo-500 group-hover:text-indigo-300"}`} />
-                        {item.name}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </li>
-              <li className="mt-auto space-y-3">
-                <div className="p-4 rounded-2xl bg-indigo-900/50 border border-indigo-800/50 backdrop-blur-sm shadow-inner">
-                  <div className="text-xs text-indigo-400 font-bold uppercase tracking-widest mb-1">Instructor</div>
-                  <div className="font-extrabold text-indigo-50 truncate text-sm">{userName}</div>
-                </div>
-                <button 
-                  onClick={handleLogout} 
-                  className="flex items-center justify-center w-full p-3.5 text-red-300 font-bold bg-red-950/30 border border-red-900/50 rounded-2xl hover:bg-red-600 hover:text-white hover:-translate-y-0.5 hover:shadow-lg transition-all duration-300 group"
-                >
-                  <XMarkIcon className="h-5 w-5 mr-2 group-hover:scale-110 transition-transform" />
-                  Logout
-                </button>
-              </li>
-            </ul>
-          </nav>
-        </div>
-      </div>
+      {loading && !courses ? (
+        <OverviewSkeleton />
+      ) : courses && courses.length === 0 ? (
+        <FirstCourse />
+      ) : courses ? (
+        <Overview courses={courses} stats={stats} />
+      ) : null}
+    </DashboardShell>
+  );
+}
 
-      {/* Main content area */}
-      <div className="lg:pl-80">
-        {/* Top bar */}
-        <div className="sticky top-0 z-40 flex h-20 shrink-0 items-center gap-x-4 border-b border-gray-100 bg-white/80 backdrop-blur-xl px-4 shadow-sm sm:gap-x-6 sm:px-6 lg:px-8 transition-all">
-          <button
-            type="button"
-            className="-m-2.5 p-2.5 text-gray-700 lg:hidden hover:text-indigo-600 transition-colors"
-            onClick={() => setSidebarOpen(true)}
-          >
-            <Bars3Icon className="h-6 w-6" />
-          </button>
+function Overview({ courses, stats }: { courses: InstructorCourse[]; stats: InstructorStats | null }) {
+  const counts = useMemo(() => {
+    const byStatus = Object.fromEntries(STATUS_ORDER.map((s) => [s, 0])) as Record<CourseStatus, number>;
+    for (const course of courses) {
+      if (course.status in byStatus) byStatus[course.status as CourseStatus] += 1;
+    }
+    return byStatus;
+  }, [courses]);
 
-          <div className="flex flex-1 gap-x-4 self-stretch lg:gap-x-6 justify-end">
-            <div className="flex items-center justify-end gap-x-4 lg:gap-x-6">
-              <div className="hidden sm:flex items-center gap-3 bg-indigo-50/50 px-4 py-2 rounded-2xl border border-indigo-100/50">
-                <div className="h-8 w-8 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white font-bold shadow-sm">
-                  {userName ? userName.charAt(0).toUpperCase() : 'I'}
-                </div>
-                <span className="text-sm font-bold text-gray-700 hidden md:block">{userName}</span>
-              </div>
-              <button 
-                onClick={handleLogout} 
-                className="flex items-center justify-center px-4 py-2.5 text-sm font-bold text-red-600 bg-red-50 hover:bg-red-500 hover:text-white rounded-xl transition-all duration-300 shadow-sm border border-red-100"
+  const recent = useMemo(
+    () =>
+      [...courses]
+        .sort((a, b) => new Date(b.updatedAt ?? 0).getTime() - new Date(a.updatedAt ?? 0).getTime())
+        .slice(0, 5),
+    [courses],
+  );
+
+  const enrolments = stats?.totalStudents ?? courses.reduce((n, c) => n + (c.studentsEnrolled ?? 0), 0);
+  const learners = stats?.uniqueStudents ?? enrolments;
+  const drafts = stats?.draftCourses ?? counts.draft;
+  const needsAttention = counts.rejected + counts.reported;
+
+  const statItems: StatItem[] = [
+    {
+      label: 'Courses',
+      value: stats?.totalCourses ?? courses.length,
+      hint: drafts > 0 ? `${plural(drafts, 'draft')} in progress` : 'No drafts in progress',
+      icon: BookOpenIcon,
+    },
+    {
+      label: 'Published',
+      value: stats?.publishedCourses ?? counts.approved,
+      hint: 'Live in the public catalog',
+      icon: CheckBadgeIcon,
+    },
+    {
+      label: 'In review',
+      value: stats?.pendingCourses ?? counts.pending,
+      hint: 'Waiting for an admin',
+      icon: ClockIcon,
+    },
+    {
+      label: 'Learners',
+      value: learners,
+      hint: learners === enrolments ? 'Enrolled across your courses' : `${plural(enrolments, 'enrolment')} in total`,
+      icon: UsersIcon,
+    },
+  ];
+
+  return (
+    <div className="mt-10 space-y-6">
+      <StatStrip items={statItems} />
+
+      {needsAttention > 0 && (
+        <Notice tone="warning" title={`${plural(needsAttention, 'course')} ${needsAttention === 1 ? 'needs' : 'need'} your attention`}>
+          {attentionText(counts.rejected, counts.reported)} Update {needsAttention === 1 ? 'it' : 'them'} in{' '}
+          <Link href={COURSES_HREF} className="font-medium underline underline-offset-2">
+            My courses
+          </Link>
+          , then submit for review again.
+        </Notice>
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+        <Panel padded={false} className="min-w-0 overflow-hidden">
+          <PanelHeader
+            eyebrow="01 — Recent"
+            title="Recently updated"
+            className="mb-0 border-b border-line px-5 py-4 sm:px-6"
+            actions={
+              <ButtonLink
+                href={COURSES_HREF}
+                variant="ghost"
+                size="sm"
+                trailing={<ArrowRightIcon className="h-3.5 w-3.5" strokeWidth={1.8} />}
               >
-                Logout
-              </button>
-            </div>
-          </div>
+                All courses
+              </ButtonLink>
+            }
+          />
+          <ul className="divide-y divide-line">
+            {recent.map((course, i) => (
+              <RecentCourseRow key={course._id} course={course} index={i} />
+            ))}
+          </ul>
+          {courses.length > recent.length && (
+            <p className="border-t border-line px-5 py-3 text-xs text-muted sm:px-6">
+              Showing {recent.length} of {courses.length} courses.
+            </p>
+          )}
+        </Panel>
+
+        <div className="flex min-w-0 flex-col gap-6">
+          <Pipeline counts={counts} total={courses.length} />
+          <QuickActions />
         </div>
-
-        {/* Dashboard content */}
-        <main className="py-8">
-          <div className="px-4 sm:px-6 lg:px-8 space-y-8">
-            {/* Welcome Header - Updated with user name */}
-            <div className="relative overflow-hidden bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 rounded-2xl p-8 text-white shadow-lg border border-indigo-500/20">
-              <div className="absolute inset-0 bg-[url('/grid.svg')] bg-center [mask-image:linear-gradient(180deg,white,rgba(255,255,255,0))] opacity-20" />
-              <h1 className="relative z-10 text-3xl font-extrabold mb-2 tracking-tight">Welcome back, {userName}!</h1>
-              <p className="relative z-10 text-indigo-100 text-lg font-medium">
-                Here's what's happening with your courses today.
-              </p>
-            </div>
-
-            {/* Stats Grid */}
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              {dashboardStats.map((item) => (
-                <div
-                  key={item.name}
-                  className="bg-white overflow-hidden shadow-sm rounded-2xl border border-gray-100 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group"
-                >
-                  <div className="p-6">
-                    <div className="flex items-center">
-                      <div className="flex-shrink-0 p-3 bg-indigo-50 ring-1 ring-indigo-100/50 rounded-xl group-hover:scale-110 transition-transform duration-300">
-                        <item.icon className="h-7 w-7 text-indigo-600" />
-                      </div>
-                      <div className="ml-5 w-0 flex-1">
-                        <dl>
-                          <dt className="text-sm font-medium text-gray-500 truncate">
-                            {item.name}
-                          </dt>
-                          <dd className="flex items-baseline">
-                            <div className="text-2xl font-semibold text-gray-900">
-                              {item.value}
-                            </div>
-                            <div
-                              className={`ml-2 flex items-baseline text-sm font-semibold ${
-                                item.changeType === 'positive'
-                                  ? 'text-green-600'
-                                  : 'text-red-600'
-                              }`}
-                            >
-                              {item.change}
-                            </div>
-                          </dd>
-                        </dl>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Recent Courses */}
-            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
-              <div className="px-6 py-5 border-b border-gray-100 bg-gray-50/50">
-                <h3 className="text-lg font-bold text-gray-900 tracking-tight">Recent Courses</h3>
-              </div>
-              <div className="p-6">
-                {recentCourses.length > 0 ? (
-                  <div className="space-y-6">
-                    {recentCourses.map((course) => (
-                      <div key={course._id} className="flex items-center justify-between p-4 bg-gray-50/50 rounded-xl border border-transparent hover:border-indigo-100 hover:bg-indigo-50/30 transition-all duration-300 group">
-                        <div className="flex-1">
-                          <h4 className="text-lg font-bold text-gray-900 group-hover:text-indigo-700 transition-colors">{course.title}</h4>
-                          <div className="mt-2 flex items-center space-x-6 text-sm text-gray-500 font-medium">
-                            <span className="flex items-center">
-                              <UserGroupIcon className="h-4 w-4 mr-1 text-gray-400" />
-                              {course.studentsEnrolled || 0} students
-                            </span>
-                            <span className="flex items-center">
-                              <ChartBarIcon className="h-4 w-4 mr-1 text-gray-400" />
-                              Status: <span className="ml-1 text-indigo-600 capitalize">{course.status}</span>
-                            </span>
-                          </div>
-                        </div>
-                        <button 
-                          onClick={() => router.push(`/dashboard/instructor/courses`)}
-                          className="ml-4 px-5 py-2.5 bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 text-white rounded-xl shadow-md hover:shadow-lg hover:-translate-y-0.5 transition-all duration-300 text-sm font-bold"
-                        >
-                          Manage
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="text-center py-10 bg-gray-50/50 rounded-xl border border-dashed border-gray-200">
-                    <div className="mx-auto w-16 h-16 bg-white rounded-full flex items-center justify-center shadow-sm border border-gray-100 mb-4">
-                      <BookOpenIcon className="h-8 w-8 text-gray-400" />
-                    </div>
-                    <p className="text-lg font-bold text-gray-900 tracking-tight">No courses yet</p>
-                    <p className="text-gray-500 mt-1 font-medium">Create your first course to get started</p>
-                    <button 
-                      onClick={() => router.push('/dashboard/instructor/courses')}
-                      className="mt-6 px-6 py-2.5 bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 text-white rounded-xl shadow-md hover:shadow-lg hover:-translate-y-0.5 transition-all duration-300 font-bold"
-                    >
-                      Create Your First Course
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Quick Actions */}
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 text-center hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group cursor-pointer" onClick={() => router.push('/dashboard/instructor/courses')}>
-                <div className="mx-auto w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center mb-4 group-hover:scale-110 group-hover:bg-indigo-100 transition-all duration-300">
-                  <BookOpenIcon className="h-8 w-8 text-indigo-600" />
-                </div>
-                <h3 className="text-lg font-bold text-gray-900 mb-2 group-hover:text-indigo-700 transition-colors">Create New Course</h3>
-                <p className="text-gray-500 mb-6 font-medium text-sm">Start building your next course</p>
-                <button 
-                  className="w-full bg-gray-50/50 group-hover:bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 text-indigo-600 group-hover:text-white py-2.5 rounded-xl font-bold shadow-sm group-hover:shadow-md transition-all duration-300 border border-gray-200 group-hover:border-transparent"
-                >
-                  Get Started
-                </button>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 text-center hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group cursor-pointer" onClick={() => router.push('/dashboard/instructor/students')}>
-                <div className="mx-auto w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center mb-4 group-hover:scale-110 group-hover:bg-indigo-100 transition-all duration-300">
-                  <UserGroupIcon className="h-8 w-8 text-indigo-600" />
-                </div>
-                <h3 className="text-lg font-bold text-gray-900 mb-2 group-hover:text-indigo-700 transition-colors">Student Analytics</h3>
-                <p className="text-gray-500 mb-6 font-medium text-sm">View detailed student progress</p>
-                <button 
-                  className="w-full bg-gray-50/50 group-hover:bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 text-indigo-600 group-hover:text-white py-2.5 rounded-xl font-bold shadow-sm group-hover:shadow-md transition-all duration-300 border border-gray-200 group-hover:border-transparent"
-                >
-                  View Analytics
-                </button>
-              </div>
-
-              <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 text-center hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group cursor-pointer" onClick={() => router.push('/dashboard/instructor/courses')}>
-                <div className="mx-auto w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center mb-4 group-hover:scale-110 group-hover:bg-indigo-100 transition-all duration-300">
-                  <AcademicCapIcon className="h-8 w-8 text-indigo-600" />
-                </div>
-                <h3 className="text-lg font-bold text-gray-900 mb-2 group-hover:text-indigo-700 transition-colors">Course Insights</h3>
-                <p className="text-gray-500 mb-6 font-medium text-sm">Check performance & feedback</p>
-                <button 
-                  className="w-full bg-gray-50/50 group-hover:bg-gradient-to-br from-indigo-600 via-blue-600 to-purple-700 text-indigo-600 group-hover:text-white py-2.5 rounded-xl font-bold shadow-sm group-hover:shadow-md transition-all duration-300 border border-gray-200 group-hover:border-transparent"
-                >
-                  View Insights
-                </button>
-              </div>
-            </div>
-          </div>
-        </main>
       </div>
     </div>
   );
 }
 
-export default function InstructorDashboard() {
+function RecentCourseRow({ course, index }: { course: InstructorCourse; index: number }) {
+  const students = course.studentsEnrolled ?? 0;
+  const updated = formatDate(course.updatedAt ?? course.createdAt);
+
   return (
-    <Suspense fallback={<div className="min-h-screen bg-gray-50 flex items-center justify-center"><div className="w-12 h-12 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin"></div></div>}>
-      <InstructorDashboardContent />
-    </Suspense>
+    <li>
+      <Link
+        href={COURSES_HREF}
+        className="group flex items-center gap-3 px-5 py-4 transition-colors hover:bg-paper-2/60 sm:gap-4 sm:px-6"
+      >
+        <span className="hidden w-6 shrink-0 font-mono text-xs tabular-nums text-faint sm:block">
+          {String(index + 1).padStart(2, '0')}
+        </span>
+        {/* Decorative: the link already reads the title, so the image alt would repeat it. */}
+        <div aria-hidden className="shrink-0">
+          <CourseThumb
+            src={course.thumbnail}
+            title={course.title}
+            category={course.category}
+            size="sm"
+            decorative
+            className="h-12 w-16 rounded-xl border border-line sm:h-14 sm:w-20"
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="truncate font-medium text-ink">{course.title}</p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted">
+            <Badge tone={statusTone(course.status)} dot>
+              {statusLabel(course.status)}
+            </Badge>
+            <span className="font-mono tabular-nums sm:hidden">{plural(students, 'learner')}</span>
+            {updated && <span className="font-mono tabular-nums">Updated {updated}</span>}
+          </div>
+        </div>
+        <div className="hidden w-20 shrink-0 text-right sm:block">
+          <p className="font-display text-[28px] leading-none tabular-nums text-ink">{students.toLocaleString()}</p>
+          <p className="eyebrow mt-1 text-[10px] text-muted">{students === 1 ? 'learner' : 'learners'}</p>
+        </div>
+        <ArrowUpRightIcon
+          className="h-4 w-4 shrink-0 text-faint transition-colors group-hover:text-ink"
+          strokeWidth={1.8}
+          aria-hidden
+        />
+      </Link>
+    </li>
+  );
+}
+
+function Pipeline({ counts, total }: { counts: Record<CourseStatus, number>; total: number }) {
+  // Always list the main stages; rejected/reported only when present.
+  const rows = STATUS_ORDER.filter((s) => counts[s] > 0 || s === 'approved' || s === 'pending' || s === 'draft');
+  const summary = rows.map((s) => `${counts[s]} ${STATUS_META[s].label.toLowerCase()}`).join(', ');
+
+  return (
+    <Panel>
+      <PanelHeader eyebrow="02 — Pipeline" title="Where your courses are" />
+      <div className="flex h-2.5 gap-[3px] overflow-hidden rounded-full bg-paper-2" role="img" aria-label={summary}>
+        {total > 0 &&
+          STATUS_ORDER.filter((s) => counts[s] > 0).map((s) => (
+            <span
+              key={s}
+              className={cn('h-full first:rounded-l-full last:rounded-r-full', STATUS_META[s].bar)}
+              style={{ width: `${(counts[s] / total) * 100}%` }}
+            />
+          ))}
+      </div>
+      <dl className="mt-4 divide-y divide-line">
+        {rows.map((s) => (
+          <div key={s} className="flex items-center justify-between py-2.5">
+            <dt className="flex items-center gap-2.5 text-sm text-ink-2">
+              <span aria-hidden className={cn('h-2 w-2 rounded-full', STATUS_META[s].bar)} />
+              {STATUS_META[s].label}
+            </dt>
+            <dd className="font-mono text-sm tabular-nums text-ink">{counts[s]}</dd>
+          </div>
+        ))}
+      </dl>
+    </Panel>
+  );
+}
+
+const QUICK_ACTIONS: {
+  title: string;
+  description: string;
+  href: string;
+  icon: ComponentType<SVGProps<SVGSVGElement>>;
+}[] = [
+  {
+    title: 'Create a course',
+    description: 'Cover, materials and an optional quiz',
+    href: NEW_COURSE_HREF,
+    icon: PlusIcon,
+  },
+  {
+    title: 'Manage courses',
+    description: 'Edit, submit for review or delete',
+    href: COURSES_HREF,
+    icon: PencilSquareIcon,
+  },
+  {
+    title: 'Browse the catalog',
+    description: 'See your published courses as learners do',
+    href: '/courses',
+    icon: GlobeAltIcon,
+  },
+];
+
+function QuickActions() {
+  return (
+    <Panel padded={false} className="overflow-hidden">
+      <PanelHeader eyebrow="03 — Shortcuts" title="Quick actions" className="mb-0 px-5 pb-3 pt-5 sm:px-6 sm:pt-6" />
+      <ul className="divide-y divide-line border-t border-line">
+        {QUICK_ACTIONS.map((action) => (
+          <li key={action.title}>
+            <Link
+              href={action.href}
+              className="group flex items-center gap-3.5 px-5 py-3.5 transition-colors hover:bg-paper-2/60 sm:px-6"
+            >
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-paper text-ink-2 transition-colors group-hover:border-ink group-hover:text-ink">
+                <action.icon className="h-[18px] w-[18px]" strokeWidth={1.6} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium text-ink">{action.title}</span>
+                <span className="block text-xs text-muted">{action.description}</span>
+              </span>
+              <ArrowUpRightIcon
+                className="h-4 w-4 shrink-0 text-faint transition-colors group-hover:text-ink"
+                strokeWidth={1.8}
+                aria-hidden
+              />
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+const PUBLISHING_STEPS = [
+  {
+    title: 'Draft it',
+    body: 'Add a title, a cover image and your materials: PDFs, images or YouTube videos. A quiz is optional.',
+  },
+  {
+    title: 'Submit for review',
+    body: 'When it is ready, send it to an admin. You can keep a course as a draft for as long as you like.',
+  },
+  {
+    title: 'Go live',
+    body: 'Once approved, the course appears in the public catalog and learners can enrol.',
+  },
+];
+
+function FirstCourse() {
+  return (
+    <section className="on-night relative mt-10 overflow-hidden rounded-2xl bg-night text-bone">
+      <div aria-hidden className="dot-grid-night pointer-events-none absolute inset-0 opacity-50" />
+      <div className="relative grid gap-10 p-6 sm:p-10 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] lg:gap-16 lg:p-12">
+        <div className="flex flex-col items-start">
+          <Eyebrow tone="brand">Your studio is ready</Eyebrow>
+          <h2 className="font-display mt-4 text-4xl leading-[0.95] sm:text-5xl">
+            Publish your <em className="italic text-brand-on-night">first</em> course
+          </h2>
+          <p className="mt-4 max-w-md text-[15px] leading-relaxed text-bone-muted">
+            Build it at your own pace. Nothing goes live until an admin has reviewed it, so you can experiment freely.
+          </p>
+          <ButtonLink
+            href={NEW_COURSE_HREF}
+            variant="accent"
+            size="lg"
+            className="mt-8"
+            leading={<PlusIcon className="h-4 w-4" strokeWidth={2} />}
+          >
+            Create your first course
+          </ButtonLink>
+        </div>
+        <ol className="divide-y divide-night-line border-y border-night-line">
+          {PUBLISHING_STEPS.map((step, i) => (
+            <li key={step.title} className="flex gap-5 py-5">
+              <span className="pt-0.5 font-mono text-xs tabular-nums text-brand-on-night">{String(i + 1).padStart(2, '0')}</span>
+              <div className="min-w-0">
+                <p className="font-medium text-bone">{step.title}</p>
+                <p className="mt-1 text-sm leading-relaxed text-bone-muted">{step.body}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+  );
+}
+
+function OverviewSkeleton() {
+  return (
+    <div className="mt-10 space-y-6" role="status" aria-busy="true" aria-label="Loading your courses">
+      <Skeleton className="h-[150px] w-full rounded-2xl" />
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+        <Skeleton className="h-[420px] rounded-2xl" />
+        <div className="space-y-6">
+          <Skeleton className="h-[230px] rounded-2xl" />
+          <Skeleton className="h-[166px] rounded-2xl" />
+        </div>
+      </div>
+    </div>
   );
 }
