@@ -40,3 +40,6 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+
+# local development uploads (production uses Vercel Blob)
+/public/uploads/
