@@ -1,92 +1,44 @@
 import { NextResponse } from 'next/server';
+import { isValidObjectId } from 'mongoose';
 import connectDB from '@/app/lib/db';
-import Certificate from '@/app/model/Certificate';
+import { requireAuth } from '@/app/lib/auth';
+import { findUserCertificates } from '@/app/lib/certificates';
 
-export async function GET(request: Request) {
-  try {
-    await connectDB();
-    
-    const { searchParams } = new URL(request.url);
-    const studentId = searchParams.get('studentId');
-    const courseId = searchParams.get('courseId');
-    const enrollmentId = searchParams.get('enrollmentId');
+export const dynamic = 'force-dynamic';
 
-    let query: any = {};
-    if (studentId) query.studentId = studentId;
-    if (courseId) query.courseId = courseId;
-    if (enrollmentId) query.enrollmentId = enrollmentId;
-
-    const certificates = await Certificate.find(query)
-      .sort({ issueDate: -1 })
-      .populate('courseId', 'title thumbnail')
-      .lean();
-
-    return NextResponse.json({
-      certificates
-    });
-
-  } catch (error) {
-    console.error('Fetch certificates error:', error);
-    return NextResponse.json(
-      { error: 'Failed to fetch certificates' },
-      { status: 500 }
-    );
-  }
+function fail(status: number, message: string) {
+  return NextResponse.json({ success: false, error: message, message }, { status });
 }
 
-export async function POST(request: Request) {
+/**
+ * The signed-in user's certificates. With `?courseId=` or `?enrollmentId=`
+ * returns `{ certificate }` (or null); without a filter returns all of the
+ * user's certificates as `{ certificates }`. Never returns anyone else's.
+ */
+export async function GET(request: Request) {
+  const auth = requireAuth(request);
+  if (auth.error) return auth.error;
+  const userId = auth.user.id;
+  if (!isValidObjectId(userId)) return fail(401, 'Authentication required');
+
+  const params = new URL(request.url).searchParams;
+  const courseId = params.get('courseId') ?? undefined;
+  const enrollmentId = params.get('enrollmentId') ?? undefined;
+  if ((courseId && !isValidObjectId(courseId)) || (enrollmentId && !isValidObjectId(enrollmentId))) {
+    return fail(400, 'Invalid course or enrollment id');
+  }
+
   try {
     await connectDB();
-    const body = await request.json();
-    const { enrollmentId, studentId, courseId } = body;
-
-    if (!enrollmentId || !studentId || !courseId) {
-      return NextResponse.json(
-        { error: 'Enrollment ID, Student ID, and Course ID are required' },
-        { status: 400 }
-      );
-    }
-
-    // Check if certificate already exists
-    const existingCertificate = await Certificate.findOne({ enrollmentId });
-    if (existingCertificate) {
-      return NextResponse.json({
-        message: 'Certificate already exists',
-        certificate: existingCertificate
-      });
-    }
-
-    // Get certificate details (you'll need to populate these from your database)
-    // For now, return a mock certificate
-    const certificate = {
-      _id: Date.now().toString(),
-      certificateId: `CERT-${Date.now().toString().slice(-8)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
-      studentName: 'John Doe', // Replace with actual student name
-      courseName: 'Test Course', // Replace with actual course name
-      instructorName: 'Test Instructor', // Replace with actual instructor name
-      issueDate: new Date().toISOString(),
-      completionDate: new Date().toISOString(),
-      metadata: {
-        level: 'beginner',
-        category: 'Programming',
-        quizScore: 90
-      }
-    };
-
-    // TODO: Save to database when you implement the full flow
-    // const newCertificate = new Certificate(certificate);
-    // await newCertificate.save();
-
+    const certificates = await findUserCertificates(userId, { courseId, enrollmentId });
+    const filtered = Boolean(courseId || enrollmentId);
     return NextResponse.json({
-      message: 'Certificate generated successfully',
-      certificate
+      success: true,
+      ...(filtered ? { certificate: certificates[0] ?? null } : {}),
+      certificates,
     });
-
   } catch (error) {
-    console.error('Certificate generation error:', error);
-    return NextResponse.json(
-      { error: 'Failed to generate certificate' },
-      { status: 500 }
-    );
+    console.error('Fetch certificates error:', error instanceof Error ? error.message : error);
+    return fail(500, 'Failed to fetch certificates');
   }
 }

@@ -1,86 +1,66 @@
 import { NextResponse } from 'next/server';
-import Enrollment from '../../../model/Enrollment';
-import Course from '../../../model/Course';
-import connectDB from '../../../lib/db';
-import User from '../../../model/User';
+import { isValidObjectId } from 'mongoose';
+import connectDB from '@/app/lib/db';
+import { requireAuth } from '@/app/lib/auth';
+import { serializeEnrollment, type EnrollmentDoc } from '@/app/lib/certificates';
+import Course from '@/app/model/Course';
+import Enrollment from '@/app/model/Enrollment';
+import User from '@/app/model/User';
 
+function fail(status: number, message: string, extra: Record<string, unknown> = {}) {
+  return NextResponse.json({ success: false, error: message, message, ...extra }, { status });
+}
+
+/** Enrols the signed-in student in an approved course. */
 export async function POST(request: Request) {
+  const auth = requireAuth(request, ['student']);
+  if (auth.error) return auth.error;
+  const studentId = auth.user.id;
+  if (!isValidObjectId(studentId)) return fail(401, 'Authentication required');
+
+  const body = await request.json().catch(() => null);
+  const courseId = body?.courseId;
+  if (typeof courseId !== 'string' || !isValidObjectId(courseId)) {
+    return fail(400, 'A valid course id is required');
+  }
+
   try {
     await connectDB();
 
-    const { courseId, studentId } = await request.json();
+    const course = await Course.exists({ _id: courseId, status: 'approved' });
+    if (!course) return fail(404, 'Course not found');
 
-    // Validate input
-    if (!courseId || !studentId) {
-      return NextResponse.json(
-        { error: 'Course ID and Student ID are required' },
-        { status: 400 }
-      );
+    const existing = await Enrollment.findOne({ student: studentId, course: courseId });
+    if (existing) {
+      return fail(409, 'You are already enrolled in this course', {
+        enrollment: serializeEnrollment(existing as EnrollmentDoc),
+      });
     }
 
-    // Check if course exists and is approved
-    const course = await Course.findById(courseId);
-    if (!course) {
-      return NextResponse.json(
-        { error: 'Course not found' },
-        { status: 404 }
-      );
-    }
-
-    if (course.status !== 'approved') {
-      return NextResponse.json(
-        { error: 'Course is not available for enrollment' },
-        { status: 400 }
-      );
-    }
-
-    // Check if already enrolled
-    const existingEnrollment = await Enrollment.findOne({ 
-      student: studentId, 
-      course: courseId 
-    });
-
-    if (existingEnrollment) {
-      return NextResponse.json(
-        { error: 'Already enrolled in this course' },
-        { status: 400 }
-      );
-    }
-
-    // Create enrollment
-    const enrollment = await Enrollment.create({
-      student: studentId,
-      course: courseId
-    });
-
-    // Add student to course's students array
-    await Course.findByIdAndUpdate(courseId, {
-      $addToSet: { students: studentId }
-    });
-
-    // Add course to user's enrolledCourses
-    await User.findByIdAndUpdate(studentId, {
-      $addToSet: { 
-        enrolledCourses: {
-          course: courseId,
-          enrolledAt: new Date()
-        }
+    let enrollment: EnrollmentDoc;
+    try {
+      enrollment = (await Enrollment.create({ student: studentId, course: courseId })) as EnrollmentDoc;
+    } catch (error) {
+      if ((error as { code?: number })?.code === 11000) {
+        return fail(409, 'You are already enrolled in this course');
       }
-    });
+      throw error;
+    }
 
-    console.log(`Student ${studentId} enrolled in course ${courseId}`);
+    await Promise.all([
+      Course.updateOne({ _id: courseId }, { $addToSet: { students: studentId } }),
+      User.updateOne(
+        { _id: studentId, 'enrolledCourses.course': { $ne: courseId } },
+        { $push: { enrolledCourses: { course: courseId, enrolledAt: new Date() } } },
+      ),
+    ]);
 
-    return NextResponse.json({ 
-      success: true, 
-      enrollment,
-      message: 'Successfully enrolled in course' 
-    });
-
-  } catch (error) {
-    console.error('Enrollment error:', error);
     return NextResponse.json(
-      { error: 'Failed to enroll in course' },
-      { status: 500 }
+      { success: true, enrollment: serializeEnrollment(enrollment), message: 'Successfully enrolled in course' },
+      { status: 201 },
     );
+  } catch (error) {
+    console.error('Enrollment error:', error instanceof Error ? error.message : error);
+    return fail(500, 'Failed to enroll in course');
   }
 }
