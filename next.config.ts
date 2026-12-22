@@ -1,10 +1,17 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  env: {
-    MONGODB_URI: process.env.MONGODB_URI,
+  images: {
+    remotePatterns: [
+      // Course thumbnails uploaded through Vercel Blob
+      { protocol: "https", hostname: "*.public.blob.vercel-storage.com" },
+    ],
   },
-  
+  // The local-upload route writes into public/uploads in development only.
+  // Keep those files out of its serverless bundle.
+  outputFileTracingExcludes: {
+    "/dashboard/instructor/api/upload": ["./public/uploads/**/*"],
+  },
 };
 
-module.exports = nextConfig; 
+export default nextConfig;

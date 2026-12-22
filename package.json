@@ -2,28 +2,30 @@
   "name": "projectnextjs",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "next dev --turbopack",
     "build": "next build --turbopack",
     "start": "next start"
   },
   "dependencies": {
-    "@auth/mongodb-adapter": "^3.11.0",
     "@google/generative-ai": "^0.24.1",
     "@heroicons/react": "^2.2.0",
+    "@vercel/blob": "^3.0.1",
     "bcryptjs": "^3.0.2",
-    "googleapis": "^166.0.0",
+    "clsx": "^2.1.1",
     "html2canvas": "^1.4.1",
     "jsonwebtoken": "^9.0.2",
     "jspdf": "^3.0.4",
     "jwt-decode": "^4.0.0",
-    "mongodb": "^6.20.0",
     "mongoose": "^8.19.1",
+    "motion": "^15.0.3",
     "next": "^16.2.3",
-    "next-auth": "^4.24.13",
-    "openai": "^6.15.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
