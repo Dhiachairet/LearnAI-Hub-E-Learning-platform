@@ -1,26 +1,242 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+/* ──────────────────────────────────────────────────────────────
+   LearnAI Hub — "Schoolhouse" design tokens
+   Paper reading surfaces, deep "night" bands, one brand accent.
+   Use these tokens (bg-paper, text-ink, border-line, bg-brand …)
+   instead of Tailwind's default palette.
+   ────────────────────────────────────────────────────────────── */
+@theme {
+  /* Paper (light, default reading surfaces) */
+  --color-paper: #f5f7fb;
+  --color-paper-2: #e9eef6;
+  --color-card: #ffffff;
+  --color-ink: #0e1b33;
+  --color-ink-2: #2c3a55;
+  --color-muted: #56637c;
+  --color-faint: #7f8ba1;
+  --color-line: #dce2ec;
+  --color-line-strong: #c3ccda;
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
+  /* Night (dark brand bands: hero, footer, sidebar) */
+  --color-night: #142a4f;
+  --color-night-2: #1b3561;
+  --color-night-3: #244172;
+  --color-night-line: #2f4b7c;
+  --color-bone: #f3f5fa;
+  --color-bone-muted: #aab7cd;
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+  /* Brand accent
+     brand          main accent fill (primary CTA, active pills, logo tile)
+     brand-fg       text/icons on a brand fill
+     brand-strong   hover state of the brand fill
+     brand-soft     light tint for backgrounds
+     brand-ink      brand-coloured text on paper/card
+     brand-on-night brand-coloured text and marks on night surfaces */
+  --color-brand: #ffc629;
+  --color-brand-fg: #0e1b33;
+  --color-brand-strong: #ffb800;
+  --color-brand-soft: #fff2c6;
+  --color-brand-ink: #875900;
+  --color-brand-on-night: #ffc629;
+  --color-ember: #f0603a;
+  --color-ember-soft: #fde3da;
+  --color-ember-ink: #b03b17;
+
+  /* Status */
+  --color-success: #1b7646;
+  --color-success-soft: #dcf0e4;
+  --color-warning: #8c5c00;
+  --color-warning-soft: #fcefd0;
+  --color-danger: #c0302a;
+  --color-danger-soft: #fce5e2;
+  --color-info: #1f5daa;
+  --color-info-soft: #e0eaf8;
+
+  --radius-xs: 4px;
+
+  --ease-out-soft: cubic-bezier(0.2, 0.7, 0.1, 1);
+
+  --animate-marquee: marquee var(--marquee-duration, 40s) linear infinite;
+  --animate-fade-up: fade-up 0.6s var(--ease-out-soft) both;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes marquee {
+    from { transform: translate3d(0, 0, 0); }
+    to { transform: translate3d(-50%, 0, 0); }
+  }
+  @keyframes fade-up {
+    from { opacity: 0; transform: translate3d(0, 12px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  @keyframes shimmer {
+    from { background-position: -200% 0; }
+    to { background-position: 200% 0; }
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+  --font-display: var(--font-instrument-serif), "Iowan Old Style", Georgia, serif;
+}
+
+/* ── Base ─────────────────────────────────────────────────────── */
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-feature-settings: "ss01", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  ::selection {
+    background: var(--color-brand);
+    color: var(--color-brand-fg);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+
+  .on-night :focus-visible,
+  [data-theme="night"] :focus-visible {
+    outline-color: var(--color-brand-on-night);
+  }
+
+  /* Native form controls inherit the paper palette */
+  input, textarea, select, button {
+    font: inherit;
+    color: inherit;
+  }
+
+  input::placeholder, textarea::placeholder {
+    color: var(--color-faint);
+  }
+}
+
+/* ── Utilities ────────────────────────────────────────────────── */
+
+/* Small uppercase mono label used above headings and in metadata */
+@utility eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.2;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+/* Editorial serif display face */
+@utility font-display {
+  font-family: var(--font-display);
+  font-weight: 400;
+  letter-spacing: -0.015em;
+}
+
+/* Paper grain overlay — put on a `relative` element */
+@utility grain {
+  position: relative;
+  isolation: isolate;
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0.35;
+    mix-blend-mode: multiply;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+}
+
+/* Grain for night surfaces (multiply would be invisible on dark) */
+@utility grain-night {
+  position: relative;
+  isolation: isolate;
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0.5;
+    mix-blend-mode: screen;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .07 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+}
+
+/* Faint dotted grid — light surfaces */
+@utility dot-grid {
+  background-image: radial-gradient(color-mix(in oklab, var(--color-ink) 14%, transparent) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Faint dotted grid — night surfaces */
+@utility dot-grid-night {
+  background-image: radial-gradient(color-mix(in oklab, var(--color-bone) 13%, transparent) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Fade the edges of horizontally scrolling / marquee content */
+@utility mask-fade-x {
+  mask-image: linear-gradient(to right, transparent, #000 8%, #000 92%, transparent);
+}
+
+/* Animated underline for text links */
+@utility link-underline {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-size: 0% 1px;
+  background-position: 0 100%;
+  background-repeat: no-repeat;
+  transition: background-size 0.35s var(--ease-out-soft);
+  &:hover {
+    background-size: 100% 1px;
+  }
+}
+
+/* Loading skeleton shimmer */
+@utility skeleton {
+  background: linear-gradient(90deg, var(--color-paper-2) 0%, var(--color-card) 50%, var(--color-paper-2) 100%);
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* ── Motion preferences ───────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }
