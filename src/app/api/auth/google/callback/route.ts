@@ -1,119 +1,138 @@
-import connectMongoDB from '../../../../lib/db';
-import User from '../../../../model/User';
-import { NextRequest, NextResponse } from 'next/server';
-import jwt from 'jsonwebtoken';
-import { google } from 'googleapis';
+import { NextResponse, type NextRequest } from 'next/server';
+import connectDB from '../../../../lib/db';
+import { signToken } from '../../../../lib/auth';
+import User, { GOOGLE_PASSWORD_SENTINEL, findUserByEmail, normalizeEmail } from '../../../../model/User';
 
-const oauth2Client = new google.auth.OAuth2(
-  process.env.GOOGLE_CLIENT_ID,
-  process.env.GOOGLE_CLIENT_SECRET,
-  'http://localhost:3000/api/auth/google/callback'
-);
+/** Must match GOOGLE_STATE_COOKIE in src/app/auth/signin/_components/auth-client.ts */
+const STATE_COOKIE = 'learnai_g_state';
+const STATE_COOKIE_PATH = '/api/auth/google';
+const ROLES = ['student', 'instructor', 'admin'];
 
-export async function GET(request: Request) {
+interface GoogleTokenResponse {
+  access_token?: string;
+  error?: string;
+}
+
+interface GoogleUserInfo {
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  picture?: string;
+}
+
+class GoogleAuthError extends Error {
+  code: string;
+  constructor(code: string, message = code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Same value the client sends: `${window.location.origin}/api/auth/google/callback`. */
+function redirectUriFor(request: NextRequest) {
+  return `${new URL(request.url).origin}/api/auth/google/callback`;
+}
+
+function redirectTo(request: NextRequest, path: string, fragment?: Record<string, string>) {
+  const url = new URL(path, request.url);
+  if (fragment) url.hash = new URLSearchParams(fragment).toString();
+  const response = NextResponse.redirect(url, 303);
+  response.cookies.set(STATE_COOKIE, '', { path: STATE_COOKIE_PATH, maxAge: 0 });
+  return response;
+}
+
+async function exchangeCode(code: string, redirectUri: string): Promise<string> {
+  const clientId = process.env.GOOGLE_CLIENT_ID ?? process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new GoogleAuthError('google_unavailable', 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not set');
+  }
+
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code,
+      client_id: clientId,
+      client_secret: clientSecret,
+      redirect_uri: redirectUri,
+      grant_type: 'authorization_code',
+    }),
+    cache: 'no-store',
+  });
+  const data = (await response.json().catch(() => ({}))) as GoogleTokenResponse;
+  if (!response.ok || !data.access_token) {
+    throw new GoogleAuthError('google_auth_failed', `Token exchange failed (${response.status} ${data.error ?? ''})`);
+  }
+  return data.access_token;
+}
+
+async function fetchProfile(accessToken: string): Promise<GoogleUserInfo> {
+  const response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    throw new GoogleAuthError('google_auth_failed', `Userinfo request failed (${response.status})`);
+  }
+  return (await response.json()) as GoogleUserInfo;
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+
+  if (searchParams.get('error')) {
+    return redirectTo(request, '/auth/signin?error=google_cancelled');
+  }
+
+  const code = searchParams.get('code');
+  if (!code) {
+    return redirectTo(request, '/auth/signin?error=no_code');
+  }
+
+  // The state must match the cookie set by the page that started the flow.
+  const state = searchParams.get('state');
+  const expectedState = request.cookies.get(STATE_COOKIE)?.value;
+  if (!state || !expectedState || state !== expectedState) {
+    return redirectTo(request, '/auth/signin?error=google_state');
+  }
+
   try {
-    await connectMongoDB();
+    const accessToken = await exchangeCode(code, redirectUriFor(request));
+    const profile = await fetchProfile(accessToken);
 
-    const { searchParams } = new URL(request.url);
-    const code = searchParams.get('code');
-
-    if (!code) {
-      return NextResponse.redirect(new URL('/auth/signin?error=no_code', request.url));
+    const email = normalizeEmail(profile.email);
+    if (!email || profile.email_verified !== true) {
+      throw new GoogleAuthError('google_email', 'Google account has no verified email');
     }
 
-    // Exchange code for tokens
-    const { tokens } = await oauth2Client.getToken(code);
-    oauth2Client.setCredentials(tokens);
+    await connectDB();
 
-    // Get Google user info
-    const oauth2 = google.oauth2({ auth: oauth2Client, version: 'v2' });
-    const { data } = await oauth2.userinfo.get();
-    const { email, name, picture } = data;
-
-    if (!email) {
-      throw new Error('Google account has no email');
-    }
-
-    // Check if user already exists
-    let user = await User.findOne({ email });
-
-    // If user doesn't exist, create with empty role and redirect to role selection
+    let user = await findUserByEmail(email);
     if (!user) {
+      const name = (typeof profile.name === 'string' && profile.name.trim()) || email.split('@')[0];
       user = new User({
-        name,
+        name: name.slice(0, 80),
         email,
-        image: picture,
-        password: 'google-oauth',
-        role: '', // Empty role for new users
+        image: typeof profile.picture === 'string' ? profile.picture : undefined,
+        password: GOOGLE_PASSWORD_SENTINEL,
+        role: '',
       });
       await user.save();
-
-      // Generate temporary token for role selection
-      const tempToken = jwt.sign(
-        {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          needsRoleSelection: true, // Flag to indicate role selection needed
-        },
-        process.env.JWT_SECRET!,
-        { expiresIn: '1h' } // Short expiration for security
-      );
-
-      // Redirect to role selection page
-      const redirectUrl = new URL('/auth/select-role', request.url);
-      redirectUrl.searchParams.set('token', tempToken);
-      return NextResponse.redirect(redirectUrl);
     }
 
-    // ✅ UPDATED: If user exists and has a role, redirect based on role
-    if (user.role) {
-      const token = jwt.sign(
-        {
-          id: user._id,
-          name: user.name,
-          email: user.email,
-          role: user.role,
-        },
-        process.env.JWT_SECRET!,
-        { expiresIn: '7d' }
-      );
+    const base = { id: user._id.toString(), name: user.name, email: user.email };
 
-      // ✅ NEW: Determine redirect path based on role
-      let redirectPath = '/';
-      if (user.role === 'instructor') {
-        redirectPath = '/dashboard/instructor';
-      } else if (user.role === 'admin') {
-        redirectPath = '/dashboard/admin';
-      }
-
-      // ✅ NEW: Redirect directly to the appropriate page
-      const redirectUrl = new URL(redirectPath, request.url);
-      redirectUrl.searchParams.set('token', token);
-      redirectUrl.searchParams.set('message', 'Signed in with Google!');
-      return NextResponse.redirect(redirectUrl);
+    if (ROLES.includes(user.role)) {
+      const token = signToken({ ...base, role: user.role }, '7d');
+      return redirectTo(request, '/auth/complete', { token });
     }
 
-    // If user exists but has no role (edge case), redirect to role selection
-    const tempToken = jwt.sign(
-      {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        needsRoleSelection: true,
-      },
-      process.env.JWT_SECRET!,
-      { expiresIn: '1h' }
-    );
-
-    const redirectUrl = new URL('/auth/select-role', request.url);
-    redirectUrl.searchParams.set('token', tempToken);
-    return NextResponse.redirect(redirectUrl);
-
+    const tempToken = signToken({ ...base, role: '', needsRoleSelection: true }, '1h');
+    return redirectTo(request, '/auth/select-role', { token: tempToken });
   } catch (error) {
-    console.error('Google callback error:', error);
-    return NextResponse.redirect(new URL('/auth/signin?error=google_auth_failed', request.url));
+    const code = error instanceof GoogleAuthError ? error.code : 'google_auth_failed';
+    console.error('Google sign-in failed:', error instanceof Error ? error.message : error);
+    return redirectTo(request, `/auth/signin?error=${code}`);
   }
 }

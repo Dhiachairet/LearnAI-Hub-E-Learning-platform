@@ -1,76 +1,100 @@
-import { NextRequest, NextResponse } from 'next/server';
-import jwt from 'jsonwebtoken';
+import { NextResponse } from 'next/server';
+import { isValidObjectId } from 'mongoose';
 import connectDB from '../../../lib/db';
-import User from '../../../model/User';
+import { requireAuth, signToken } from '../../../lib/auth';
+import User, { EDUCATION_LEVELS, EXPERTISE_AREAS } from '../../../model/User';
 
-export async function POST(request: NextRequest) {
+const SELF_SERVICE_ROLES = ['student', 'instructor'] as const;
+type SelfServiceRole = (typeof SELF_SERVICE_ROLES)[number];
+
+const DASHBOARD: Record<string, string> = {
+  student: '/dashboard/student',
+  instructor: '/dashboard/instructor',
+  admin: '/dashboard/admin',
+};
+
+function fail(status: number, message: string) {
+  return NextResponse.json({ success: false, error: message, message }, { status });
+}
+
+function sessionFor(user: { _id: { toString(): string }; name?: string; email?: string; role: string }) {
+  const token = signToken({ id: user._id.toString(), name: user.name, email: user.email, role: user.role }, '7d');
+  return {
+    token,
+    redirect: DASHBOARD[user.role] ?? '/',
+    user: { id: user._id.toString(), name: user.name, email: user.email, role: user.role },
+  };
+}
+
+/**
+ * Sets the role of a user who signed up without one. Accepts the temporary
+ * role-selection token (and legacy role-less tokens). A role that is already
+ * set is never changed; a temporary token just gets a session for it.
+ */
+export async function POST(request: Request) {
+  const auth = requireAuth(request, undefined, { allowRoleSelection: true });
+  if (auth.error) return auth.error;
+
+  // A full session already has its role. Refusing it here keeps this endpoint
+  // from re-issuing 7-day tokens indefinitely for any valid token.
+  if (!auth.user.needsRoleSelection && auth.user.role) {
+    return fail(409, 'Your role is already set');
+  }
+
   try {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return fail(400, 'Invalid request body');
+    }
+
+    const { role, educationLevel, expertiseArea } = (body ?? {}) as Record<string, unknown>;
+    if (!SELF_SERVICE_ROLES.includes(role as SelfServiceRole)) {
+      return fail(400, 'Choose either student or instructor');
+    }
+    const chosenRole = role as SelfServiceRole;
+
+    if (!isValidObjectId(auth.user.id)) {
+      return fail(401, 'Your session is invalid. Please sign in again.');
+    }
+
     await connectDB();
 
-    const authHeader = request.headers.get('authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return NextResponse.json({ message: 'Unauthorized' }, { status: 401 });
+    const update: Record<string, unknown> = { role: chosenRole };
+    if (chosenRole === 'student') {
+      update.educationLevel = EDUCATION_LEVELS.includes(educationLevel as (typeof EDUCATION_LEVELS)[number])
+        ? educationLevel
+        : '';
+    } else {
+      update.expertiseArea = Array.isArray(expertiseArea)
+        ? [...new Set(expertiseArea.filter((area): area is string => EXPERTISE_AREAS.includes(area)))]
+        : [];
     }
 
-    const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as any;
-
-    // Check if this token is for role selection
-    if (!decoded.needsRoleSelection) {
-      return NextResponse.json({ message: 'Invalid token' }, { status: 401 });
-    }
-
-    const { role, educationLevel, expertiseArea } = await request.json();
-
-    if (!role || !['student', 'instructor'].includes(role)) {
-      return NextResponse.json({ message: 'Invalid role' }, { status: 400 });
-    }
-
-    // Update user with selected role
-    const updatedUser = await User.findByIdAndUpdate(
-      decoded.id,
-      { 
-        role,
-        ...(role === 'student' && { educationLevel }),
-        ...(role === 'instructor' && { expertiseArea })
-      },
-      { new: true }
+    // Only fills an empty role, so a stale or replayed token can't switch roles.
+    const updated = await User.findOneAndUpdate(
+      { _id: auth.user.id, role: { $in: ['', null] } },
+      { $set: update },
+      { new: true },
     );
 
-    if (!updatedUser) {
-      return NextResponse.json({ message: 'User not found' }, { status: 404 });
+    if (updated) {
+      return NextResponse.json({ success: true, message: 'Role updated successfully', ...sessionFor(updated) });
     }
 
-    // Generate new token with the role
-    const newToken = jwt.sign(
-      {
-        id: updatedUser._id,
-        name: updatedUser.name,
-        email: updatedUser.email,
-        role: updatedUser.role,
-      },
-      process.env.JWT_SECRET!,
-      { expiresIn: '7d' }
-    );
-    const redirectUrl = role === 'instructor' ? '/dashboard/instructor' : '/';
-
+    const existing = await User.findById(auth.user.id);
+    if (!existing) {
+      return fail(404, 'We couldn’t find your account. Please sign up again.');
+    }
     return NextResponse.json({
-  message: 'Role updated successfully',
-  token: newToken,
-  redirect: redirectUrl, // ✅ Add this line
-  user: {
-    id: updatedUser._id,
-    name: updatedUser.name,
-    email: updatedUser.email,
-    role: updatedUser.role,
-  }
-});
-
+      success: true,
+      message: 'Your role is already set',
+      alreadySet: true,
+      ...sessionFor(existing),
+    });
   } catch (error) {
-    console.error('Role update error:', error);
-    return NextResponse.json(
-      { message: 'Internal server error' },
-      { status: 500 }
-    );
+    console.error('Role update failed:', error instanceof Error ? error.message : error);
+    return fail(500, 'We couldn’t save your role right now. Please try again.');
   }
 }

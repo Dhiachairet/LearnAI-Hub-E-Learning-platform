@@ -1,179 +1,180 @@
 'use client';
 
-import { useState } from 'react';
-import { UserPlusIcon, EyeIcon, EyeSlashIcon } from '@heroicons/react/24/outline';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState, type FormEvent } from 'react';
+import { ArrowRightIcon, EnvelopeIcon, UserIcon } from '@heroicons/react/24/outline';
+import { Button, Field, Input, Notice } from '../../components/ui';
+import { dashboardPathFor, getSessionUser, setToken } from '../../lib/session';
+import { AuthHeading, AuthShell, OrDivider } from '../signin/_components/AuthShell';
+import { GoogleButton } from '../signin/_components/GoogleButton';
+import { PasswordInput } from '../signin/_components/PasswordInput';
+import {
+  apiMessage,
+  readAuthParams,
+  readJson,
+  rememberNext,
+  withNext,
+  type AuthParams,
+} from '../signin/_components/auth-client';
 
-const GoogleIcon = () => (
-  <svg className="h-5 w-5 mr-2" viewBox="0 0 24 24" fill="currentColor">
-    <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
-    <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
-    <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z" fill="#FBBC05"/>
-    <path d="M12 5.38c1.62 0 3.06.55 4.21 1.64l3.15-3.15C17.45 2.09 15.72 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
-  </svg>
-);
+const MIN_PASSWORD = 8;
 
-export default function SignUp() {
+export default function SignUpPage() {
+  const router = useRouter();
+  const [params, setParams] = useState<AuthParams>({ next: null, error: null, message: null });
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [name, setName] = useState('');
-  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  // Handle normal signup
- // In your handleSubmit function, update the success part:
-const handleSubmit = async (e: React.FormEvent) => {
-  e.preventDefault();
-  const data = { email, name, password };
+  useEffect(() => {
+    const parsed = readAuthParams(window.location.search);
+    setParams(parsed);
+    if (parsed.error) setError(parsed.error);
+  }, []);
 
-  try {
-    const response = await fetch('/auth/api/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-
-    const result = await response.json();
-    if (response.ok) {
-      localStorage.setItem('token', result.token);
-      
-      // Check if user needs role selection
-      if (result.needsRoleSelection) {
-        window.location.href = `/auth/select-role?token=${result.token}`;
-      } else if (result.redirect) {
-        window.location.href =
-          result.redirect +
-          `?message=${encodeURIComponent(result.message)}&token=${encodeURIComponent(result.token)}`;
-      } else {
-        window.location.href = '/';
-      }
-    } else {
-      setMessage(`Error: ${result.message || 'Registration failed'}`);
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (password.length < MIN_PASSWORD) {
+      setPasswordError(`Use at least ${MIN_PASSWORD} characters.`);
+      return;
     }
-  } catch (error) {
-    setMessage('An error occurred. Please try again.');
-    console.error('Signup error:', error);
-  }
-};
+    setPasswordError(null);
+    setSubmitting(true);
 
-  // 🔹 Google sign-up logic (same as SignIn)
-  const googleAuthUrl =
-    `https://accounts.google.com/o/oauth2/v2/auth?` +
-    `client_id=${process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID}&` +
-    `redirect_uri=${encodeURIComponent('http://localhost:3000/api/auth/google/callback')}&` +
-    `response_type=code&` +
-    `scope=${encodeURIComponent('profile email')}`;
+    try {
+      const response = await fetch('/auth/api/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name.trim(), email: email.trim(), password }),
+      });
+      const data = await readJson(response);
+      if (!response.ok || typeof data.token !== 'string') {
+        setError(apiMessage(data, 'We couldn’t create your account. Please try again.'));
+        setSubmitting(false);
+        return;
+      }
 
-  const handleGoogleSignUp = () => {
-    window.location.href = googleAuthUrl;
+      setToken(data.token);
+      if (data.needsRoleSelection) {
+        rememberNext(params.next);
+        router.replace('/auth/select-role');
+        return;
+      }
+      router.replace(params.next ?? dashboardPathFor(getSessionUser()?.role));
+    } catch {
+      setError('We couldn’t reach the server. Check your connection and try again.');
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div
-      className="min-h-screen text-white"
-      style={{
-        background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-      }}
+    <AuthShell
+      statement={
+        <>
+          Learn deeply, with a tutor that’s <em>read</em> the lesson.
+        </>
+      }
+      topRight={<p className="eyebrow text-faint">Step 01 / 02</p>}
     >
-      <div className="absolute inset-0 bg-black/10" />
+      <AuthHeading
+        eyebrow="Create your account"
+        title={
+          <>
+            Start learning, <em>properly</em>.
+          </>
+        }
+        description="It takes a minute. Next, you’ll choose whether you’re here to learn or to teach."
+      />
 
-      <div className="relative max-w-md mx-auto py-24 px-4 sm:py-32 sm:px-6 lg:px-8">
-        <div className="bg-white/90 backdrop-blur-sm p-8 rounded-xl shadow-2xl">
-          <h2 className="text-3xl font-bold text-gray-800 text-center mb-6">Sign Up</h2>
-
-          {message && (
-            <p
-              className={`text-center mb-4 text-sm ${
-                message.includes('Error') ? 'text-red-500' : 'text-emerald-600'
-              }`}
-            >
-              {message}
-            </p>
-          )}
-
-          {/* Regular signup form */}
-          <form onSubmit={handleSubmit} className="space-y-6">
-            {/* Name */}
-            <div>
-              <label htmlFor="name" className="block text-sm font-medium text-gray-700">
-                Name
-              </label>
-              <input
-                type="text"
-                id="name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 text-gray-900"
-                required
-              />
-            </div>
-
-            {/* Email */}
-            <div>
-              <label htmlFor="email" className="block text-sm font-medium text-gray-700">
-                Email
-              </label>
-              <input
-                type="email"
-                id="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 text-gray-900"
-                required
-              />
-            </div>
-
-            {/* Password */}
-            <div className="relative">
-              <label htmlFor="password" className="block text-sm font-medium text-gray-700">
-                Password
-              </label>
-              <input
-                type={showPassword ? 'text' : 'password'}
-                id="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500 text-gray-900 pr-10"
-                required
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword(!showPassword)}
-                className="absolute inset-y-0 right-0 flex items-center h-[135%] px-3 text-gray-500 hover:text-gray-700"
-              >
-                {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
-              </button>
-            </div>
-
-            {/* Submit Button */}
-            <button
-              type="submit"
-              className="w-full py-3 px-4 bg-indigo-600 text-white font-medium rounded-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 flex items-center justify-center transition"
-            >
-              <UserPlusIcon className="h-5 w-5 mr-2" />
-              Sign Up
-            </button>
-          </form>
-
-          {/* 🔹 Google Sign-Up */}
-          <div className="mt-6 text-center">
-            <button
-              onClick={handleGoogleSignUp}
-              className="w-full py-3 px-4 bg-white text-gray-800 font-medium rounded-md hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 flex items-center justify-center shadow-md transition"
-            >
-              <GoogleIcon />
-              Continue with Google
-            </button>
-          </div>
-
-          {/* Sign In Link */}
-          <p className="mt-4 text-center text-sm text-gray-600">
-            Already have an account?{' '}
-            <a href="/auth/signin" className="text-indigo-600 hover:underline font-medium">
-              Sign in
-            </a>
-          </p>
+      {error && (
+        <div className="mt-8">
+          <Notice tone="danger" onDismiss={() => setError(null)}>
+            {error}
+          </Notice>
         </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="mt-8 space-y-5">
+        <Field label="Name" htmlFor="name">
+          <Input
+            id="name"
+            name="name"
+            autoComplete="name"
+            placeholder="Ada Lovelace"
+            required
+            maxLength={80}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            leading={<UserIcon strokeWidth={1.6} />}
+          />
+        </Field>
+
+        <Field label="Email" htmlFor="email">
+          <Input
+            id="email"
+            type="email"
+            name="email"
+            autoComplete="email"
+            inputMode="email"
+            placeholder="you@example.com"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            leading={<EnvelopeIcon strokeWidth={1.6} />}
+          />
+        </Field>
+
+        <Field
+          label="Password"
+          htmlFor="password"
+          hint={`At least ${MIN_PASSWORD} characters.`}
+          error={passwordError}
+        >
+          <PasswordInput
+            id="password"
+            name="password"
+            autoComplete="new-password"
+            placeholder="Choose a password"
+            required
+            minLength={MIN_PASSWORD}
+            maxLength={72}
+            invalid={Boolean(passwordError)}
+            value={password}
+            onChange={(e) => {
+              setPassword(e.target.value);
+              if (passwordError && e.target.value.length >= MIN_PASSWORD) setPasswordError(null);
+            }}
+          />
+        </Field>
+
+        <Button
+          type="submit"
+          size="lg"
+          className="mt-2 w-full"
+          loading={submitting}
+          trailing={<ArrowRightIcon className="h-4 w-4" strokeWidth={1.8} />}
+        >
+          {submitting ? 'Creating your account…' : 'Create account'}
+        </Button>
+      </form>
+
+      <div className="my-6">
+        <OrDivider />
       </div>
-    </div>
+
+      <GoogleButton next={params.next} label="Sign up with Google" disabled={submitting} onError={setError} />
+
+      <p className="mt-8 text-center text-sm text-muted lg:text-left">
+        Already have an account?{' '}
+        <Link href={withNext('/auth/signin', params.next)} className="font-medium text-ink underline decoration-line-strong underline-offset-4 transition-colors hover:decoration-ink">
+          Sign in
+        </Link>
+      </p>
+    </AuthShell>
   );
 }
