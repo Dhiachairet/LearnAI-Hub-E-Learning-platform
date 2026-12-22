@@ -1,484 +1,356 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { usePathname } from 'next/navigation';
-import { 
-  ChatBubbleLeftRightIcon, 
-  XMarkIcon, 
-  PaperAirplaneIcon,
-  UserIcon,
-  SparklesIcon,
-  ClockIcon,
-  AcademicCapIcon,
-  ListBulletIcon,
-  TrashIcon
-} from '@heroicons/react/24/outline';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { BookOpenIcon, ClockIcon, PencilSquareIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { cn } from '../lib/cn';
+import { useSession } from '../lib/session';
+import { LogoMark } from './ui';
+import { Composer, type ComposerHandle } from './chatbot/Composer';
+import { TUTOR_OPEN_EVENT, type TutorOpenDetail } from './chatbot/events';
+import { HistoryView } from './chatbot/HistoryView';
+import { SignedOut } from './chatbot/SignedOut';
+import { Thread, type Suggestion } from './chatbot/Thread';
+import { useCourseContext, type TutorContext } from './chatbot/useCourseContext';
+import { useTutorChat } from './chatbot/useTutorChat';
 
-interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp: Date;
-}
+// Global AI tutor: a launcher in the bottom-right corner and a chat panel
+// (full-screen sheet on phones). Rendered once from the root layout; pages can
+// open it or set the current material via ./chatbot/events.
 
-interface ChatHistory {
-  _id: string;
-  title: string;
-  lastUpdated: string;
-  messages: any[];
-}
+const spring = { type: 'spring', stiffness: 380, damping: 30 } as const;
 
-interface CourseContext {
-  title: string;
-  description: string;
-  content?: string;
-}
-
-interface ChatbotProps {
-  courseContext?: CourseContext;
-}
-
-export default function Chatbot({ courseContext }: ChatbotProps) {
-  const pathname = usePathname();
-  const [isOpen, setIsOpen] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
-  const [chatHistories, setChatHistories] = useState<ChatHistory[]>([]);
-  const [currentChatId, setCurrentChatId] = useState<string | null>(null);
-  const [dynamicCourseContext, setDynamicCourseContext] = useState<CourseContext | null>(null);
-
-  const [messages, setMessages] = useState<Message[]>([
+function suggestionsFor(context: TutorContext | null): Suggestion[] {
+  const course = context?.courseTitle;
+  const material = context?.materialTitle;
+  if (course) {
+    const topic = material ? `"${material}"` : `the course "${course}"`;
+    return [
+      {
+        label: 'Explain this lesson',
+        prompt: material
+          ? `Explain "${material}" from ${course} step by step, with a simple example.`
+          : `Explain the core ideas of "${course}" step by step, with a simple example.`,
+      },
+      {
+        label: 'Quiz me',
+        prompt: `Quiz me on ${topic}. Ask one multiple-choice question at a time and wait for my answer before giving feedback.`,
+      },
+      { label: 'Summarise', prompt: `Summarise the key points of ${topic} as a short list.` },
+    ];
+  }
+  return [
     {
-      id: '1',
-      role: 'assistant',
-      content: 'Hello! I\'m your AI learning assistant. I can help you understand course material, explain concepts, and answer questions. How can I help you today?',
-      timestamp: new Date()
-    }
-  ]);
-  const [input, setInput] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+      label: 'Explain a concept',
+      prompt: "I'd like a concept explained. Ask me which one, then explain it simply with an example.",
+    },
+    {
+      label: 'Quiz me',
+      prompt: "Quiz me on something I'm studying. Ask me the topic first, then one multiple-choice question at a time.",
+    },
+    {
+      label: 'Summarise',
+      prompt: "Help me summarise what I'm studying. Ask for the topic or my notes, then give me the key points as a short list.",
+    },
+  ];
+}
 
-  // Auto-scroll to bottom
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+function HeaderButton({
+  label,
+  onClick,
+  pressed,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  pressed?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      aria-pressed={pressed}
+      className={cn(
+        'flex h-9 w-9 items-center justify-center rounded-full transition-colors duration-200 [&_svg]:h-[18px] [&_svg]:w-[18px]',
+        pressed ? 'bg-bone text-night' : 'text-bone-muted hover:bg-night-3 hover:text-bone',
+      )}
+    >
+      {children}
+    </button>
+  );
+}
 
-  // Auto-focus input when chat opens
-  useEffect(() => {
-    if (isOpen && inputRef.current) {
-      setTimeout(() => inputRef.current?.focus(), 100);
-      fetchChatHistory();
-    }
-  }, [isOpen]);
+function ContextChip({ context }: { context: TutorContext | null }) {
+  if (!context || (!context.courseTitle && !context.loading)) {
+    return <p className="text-[12.5px] text-bone-muted">Ask about any course, concept or quiz.</p>;
+  }
+  return (
+    <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-night-line bg-night-2 py-1 pl-1 pr-3 text-[12.5px]">
+      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-brand text-brand-fg">
+        <BookOpenIcon className="h-3 w-3" strokeWidth={2} />
+      </span>
+      {context.courseTitle ? (
+        <span className="min-w-0 truncate" title={[context.courseTitle, context.materialTitle].filter(Boolean).join(' / ')}>
+          <span className="text-bone">{context.courseTitle}</span>
+          {context.materialTitle && (
+            <>
+              <span className="mx-1.5 text-bone-muted/70">/</span>
+              <span className="text-bone-muted">{context.materialTitle}</span>
+            </>
+          )}
+        </span>
+      ) : (
+        <span className="text-bone-muted">Reading this course…</span>
+      )}
+    </div>
+  );
+}
 
-  // Fetch dynamic course context based on URL
+export default function Chatbot() {
+  const pathname = usePathname();
+  const { user, ready } = useSession();
+  const reduce = useReducedMotion();
+  const titleId = useId();
+
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState<'chat' | 'history'>('chat');
+  const [draft, setDraft] = useState('');
+  const composer = useRef<ComposerHandle>(null);
+  const launcher = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const wasOpen = useRef(false);
+
+  const hidden = !pathname || pathname.startsWith('/auth');
+  const needsRole = Boolean(user && (user.needsRoleSelection || !user.role));
+  const signedIn = Boolean(user) && !needsRole;
+  const userId = user?.id ?? null;
+
+  const chat = useTutorChat();
+  const context = useCourseContext(pathname, open && signedIn, userId);
+  const sendContext = { courseId: context?.courseId ?? null, materialId: context?.materialId ?? null };
+
+  // Latest values for the window event listener below.
+  const latest = useRef({ hidden, signedIn, sendContext, send: chat.send });
   useEffect(() => {
-    const courseIdMatch = pathname?.match(/\/courses\/([a-zA-Z0-9_-]+)/);
-    if (courseIdMatch && courseIdMatch[1]) {
-      const courseId = courseIdMatch[1];
-      
-      // Avoid fetching if it's the `page.tsx` base path or specific paths that don't hold IDs 
-      if (courseId.length > 5) {
-        fetch(`/auth/api/courses/${courseId}`)
-          .then(res => res.json())
-          .then(data => {
-            if (data.success && data.course) {
-              setDynamicCourseContext({
-                title: data.course.title,
-                description: data.course.description,
-                content: `Category: ${data.course.category}, Level: ${data.course.level}`
-              });
-            }
-          })
-          .catch(err => console.error("Failed to fetch course context", err));
-      }
-    } else {
-      setDynamicCourseContext(null);
-    }
+    latest.current = { hidden, signedIn, sendContext, send: chat.send };
+  });
+
+  // A different (or no) account must never see the previous conversations.
+  const { forget } = chat;
+  useEffect(() => {
+    forget();
+    setView('chat');
+    setDraft('');
+  }, [userId, forget]);
+
+  useEffect(() => {
+    if (hidden) setOpen(false);
+  }, [hidden]);
+
+  // On phones the sheet covers the page, so close it when the route changes
+  // (e.g. a link inside an answer). On larger screens it stays open.
+  const lastPath = useRef(pathname);
+  useEffect(() => {
+    if (lastPath.current === pathname) return;
+    lastPath.current = pathname;
+    if (window.matchMedia('(max-width: 639px)').matches) setOpen(false);
   }, [pathname]);
 
-  const fetchChatHistory = async () => {
-    try {
-      const token = localStorage.getItem('token');
-      if (!token) return;
-      const res = await fetch('/auth/api/chat', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (data.success) {
-        setChatHistories(data.chats);
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const loadChat = (chatId: string) => {
-    const history = chatHistories.find(c => c._id === chatId);
-    if (history) {
-      setCurrentChatId(chatId);
-      setMessages(history.messages.map((msg, index) => ({
-        id: index.toString(),
-        role: msg.role,
-        content: msg.content,
-        timestamp: new Date(msg.timestamp || Date.now())
-      })));
-      setShowHistory(false);
-    }
-  };
-
-  const handleSendMessage = async () => {
-    if (!input.trim() || isLoading) return;
-
-    const userMessage: Message = {
-      id: Date.now().toString(),
-      role: 'user',
-      content: input.trim(),
-      timestamp: new Date()
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const { hidden: isHidden, signedIn: canSend, sendContext: ctx, send } = latest.current;
+      if (isHidden) return;
+      const detail = (e as CustomEvent<TutorOpenDetail>).detail ?? {};
+      setOpen(true);
+      setView('chat');
+      const prompt = detail.prompt?.trim();
+      if (!prompt) return;
+      if (canSend && detail.send && send(prompt, ctx)) return;
+      setDraft(prompt);
     };
+    window.addEventListener(TUTOR_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(TUTOR_OPEN_EVENT, onOpen);
+  }, []);
 
-    // Add user message immediately
-    setMessages(prev => [...prev, userMessage]);
-    setInput('');
-    setIsLoading(true);
-    setError(null);
+  // Phones get a full-screen sheet: lock the page behind it.
+  useEffect(() => {
+    if (!open || !window.matchMedia('(max-width: 639px)').matches) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [open]);
 
-    try {
-      const token = localStorage.getItem('token');
-      if (!token) {
-        throw new Error('Please sign in to use the chatbot');
-      }
-
-      const activeContext = courseContext || dynamicCourseContext;
-      const contextString = activeContext ? JSON.stringify(activeContext) : undefined;
-
-      const response = await fetch('/auth/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          messages: [...messages, userMessage].map(msg => ({
-            role: msg.role,
-            content: msg.content
-          })),
-          courseContent: contextString,
-          chatId: currentChatId
-        })
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to send message');
-      }
-
-      // Add empty assistant message that we will populate
-      const assistantMessageId = (Date.now() + 1).toString();
-      setMessages(prev => [...prev, {
-        id: assistantMessageId,
-        role: 'assistant',
-        content: '',
-        timestamp: new Date()
-      }]);
-      setIsLoading(false);
-
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-      let assistantContent = '';
-
-      if (reader) {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          const chunk = decoder.decode(value, { stream: true });
-          const lines = chunk.split('\n');
-
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const dataStr = line.slice(6).trim();
-              if (!dataStr) continue;
-
-              try {
-                const parsed = JSON.parse(dataStr);
-                
-                if (parsed.text) {
-                  assistantContent += parsed.text;
-                  setMessages(prev => prev.map(msg => 
-                    msg.id === assistantMessageId 
-                      ? { ...msg, content: assistantContent }
-                      : msg
-                  ));
-                }
-
-                if (parsed.done && parsed.chatId && !currentChatId) {
-                  setCurrentChatId(parsed.chatId);
-                  fetchChatHistory();
-                }
-              } catch (e) {
-                console.error("Error parsing stream chunk", e);
-              }
-            }
-          }
-        }
-      }
-    } catch (err: any) {
-      setError(err.message || 'Failed to send message');
-      
-      // Add error message from assistant
-      const errorMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: `I apologize, but I encountered an error: ${err.message}. Please try again.`,
-        timestamp: new Date()
-      };
-      setMessages(prev => [...prev, errorMessage]);
-    } finally {
-      setIsLoading(false);
+  // On open, focus the composer (desktop) or the sheet itself (phones, so the
+  // keyboard doesn't pop up); return focus to the launcher when closing.
+  useEffect(() => {
+    const wasOpenBefore = wasOpen.current;
+    wasOpen.current = open;
+    if (!open) {
+      if (wasOpenBefore) launcher.current?.focus();
+      return;
     }
-  };
+    const desktop = window.matchMedia('(min-width: 640px)').matches;
+    const frame = requestAnimationFrame(() => {
+      if (desktop && composer.current) composer.current.focus();
+      else panel.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
 
-  const handleKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSendMessage();
+  if (!ready || hidden) return null;
+
+  const close = () => setOpen(false);
+  const submit = () => {
+    if (chat.send(draft, sendContext)) setDraft('');
+  };
+  const newConversation = () => {
+    chat.reset();
+    setDraft('');
+    setView('chat');
+    requestAnimationFrame(() => composer.current?.focus());
+  };
+  const toggleHistory = () => {
+    if (view === 'history') {
+      setView('chat');
+      return;
     }
+    setView('history');
+    if (chat.history.status !== 'ready') void chat.loadHistory();
+  };
+  const openFromHistory = async (id: string) => {
+    const opened = await chat.openChat(id);
+    if (opened) setView('chat');
+    return opened;
   };
 
-  const formatTime = (date: Date) => {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  };
-
-  const suggestedQuestions = [
-    "Explain the main concept of this course",
-    "What are the key takeaways?",
-    "Can you give me an example?",
-    "Help me understand this topic",
-    "What should I focus on for the quiz?"
-  ];
-
-  const clearChat = () => {
-    setCurrentChatId(null);
-    setMessages([
-      {
-        id: '1',
-        role: 'assistant',
-        content: 'Hello! I\'m your AI learning assistant. I can help you understand course material, explain concepts, and answer questions. How can I help you today?',
-        timestamp: new Date()
-      }
-    ]);
-  };
-
-  const activeContext = courseContext || dynamicCourseContext;
+  const signInHref = `/auth/signin?next=${encodeURIComponent(pathname)}`;
 
   return (
     <>
-      {/* Chatbot Button */}
-      <button
-        onClick={() => setIsOpen(true)}
-        className="fixed bottom-6 right-6 z-40 flex items-center justify-center w-14 h-14 rounded-full bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow-xl hover:from-blue-700 hover:to-purple-700 transition-all duration-300 hover:scale-105 group"
-        aria-label="Open chatbot"
-      >
-        <ChatBubbleLeftRightIcon className="h-6 w-6" />
-        <span className="absolute -top-2 -right-2 w-5 h-5 bg-red-500 rounded-full flex items-center justify-center text-xs animate-pulse">
-          <SparklesIcon className="h-3 w-3 text-white" />
-        </span>
-      </button>
+      <AnimatePresence>
+        {!open && (
+          <motion.button
+            key="tutor-launcher"
+            ref={launcher}
+            type="button"
+            onClick={() => setOpen(true)}
+            aria-label="Open AI tutor"
+            aria-haspopup="dialog"
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.92 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.92 }}
+            transition={spring}
+            whileTap={reduce ? undefined : { scale: 0.96 }}
+            className={cn(
+              'group fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-40 flex h-[52px] w-[52px] items-center justify-center gap-2.5 rounded-full',
+              'bg-brand text-brand-fg shadow-[0_14px_36px_-14px_rgb(20_42_79/0.6)] ring-1 ring-ink/10 transition-colors duration-200',
+              // Phones: a brand-coloured circle (the mark's tile melts into it). Larger screens: ink pill with a label.
+              'sm:bottom-6 sm:right-6 sm:w-auto sm:justify-start sm:bg-ink sm:pl-2 sm:pr-5 sm:text-bone sm:ring-bone/15 sm:hover:bg-ink-2',
+            )}
+          >
+            <LogoMark className="h-9 w-9 transition-transform duration-500 ease-out group-hover:rotate-[60deg]" />
+            <span className="hidden text-[14px] font-medium tracking-tight sm:inline">Ask tutor</span>
+          </motion.button>
+        )}
+      </AnimatePresence>
 
-      {/* Chatbot Modal */}
-      {isOpen && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center sm:p-0">
-          {/* Backdrop */}
-          <div 
-            className="fixed inset-0 bg-black/50 backdrop-blur-sm transition-opacity"
-            onClick={() => setIsOpen(false)}
-          />
-
-          {/* Chat Container */}
-          <div className="relative w-full max-w-2xl h-[80vh] sm:h-[600px] bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden transform transition-all">
-            {/* Header */}
-            <div className="bg-gradient-to-r from-blue-600 to-purple-600 p-6 text-white">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-3">
-                  <div className="p-2 bg-white/20 rounded-full">
-                    <AcademicCapIcon className="h-6 w-6" />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold">AI Learning Assistant</h3>
-                    <p className="text-blue-100 text-sm truncate max-w-[200px] sm:max-w-xs">
-                      {activeContext ? `Helping with: ${activeContext.title}` : 'Ready to help you learn!'}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <button
-                    onClick={() => {
-                      setShowHistory(!showHistory);
-                      if (!showHistory) fetchChatHistory();
-                    }}
-                    className="p-2 hover:bg-white/20 rounded-full transition"
-                    title="Toggle History"
-                  >
-                    <ListBulletIcon className="h-5 w-5" />
-                  </button>
-                  <button
-                    onClick={clearChat}
-                    className="px-3 py-1 text-sm bg-white/20 rounded-lg hover:bg-white/30 transition"
-                    title="New chat"
-                  >
-                    New
-                  </button>
-                  <button
-                    onClick={() => setIsOpen(false)}
-                    className="p-2 hover:bg-white/20 rounded-full transition"
-                  >
-                    <XMarkIcon className="h-5 w-5" />
-                  </button>
+      <AnimatePresence>
+        {open && (
+          <motion.section
+            key="tutor-panel"
+            ref={panel}
+            tabIndex={-1}
+            role="dialog"
+            aria-labelledby={titleId}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                close();
+              }
+            }}
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 28, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.97 }}
+            transition={spring}
+            style={{ transformOrigin: 'bottom right' }}
+            className="fixed inset-0 z-[60] flex flex-col overflow-hidden bg-card outline-none sm:inset-auto sm:bottom-6 sm:right-6 sm:h-[min(640px,calc(100dvh-3rem))] sm:w-[400px] sm:rounded-2xl sm:border sm:border-line sm:shadow-[0_40px_100px_-32px_rgb(20_42_79/0.55)]"
+          >
+            <header className="on-night relative shrink-0 overflow-hidden bg-night px-4 pb-4 pt-[max(0.875rem,env(safe-area-inset-top))] text-bone sm:pt-3.5">
+              <div
+                aria-hidden
+                className="dot-grid-night pointer-events-none absolute inset-0 opacity-50 [mask-image:linear-gradient(to_bottom,#000,transparent_85%)]"
+              />
+              <div className="relative flex items-center gap-3">
+                <LogoMark className="h-9 w-9 rounded-[10px]" />
+                <h2 id={titleId} className="min-w-0 flex-1 font-display text-[27px] leading-none">
+                  AI <em>tutor</em>
+                </h2>
+                <div className="-mr-1 flex items-center gap-0.5">
+                  {signedIn && (
+                    <>
+                      <HeaderButton label="New conversation" onClick={newConversation}>
+                        <PencilSquareIcon strokeWidth={1.6} />
+                      </HeaderButton>
+                      <HeaderButton label="Conversation history" pressed={view === 'history'} onClick={toggleHistory}>
+                        <ClockIcon strokeWidth={1.6} />
+                      </HeaderButton>
+                    </>
+                  )}
+                  <HeaderButton label="Close tutor" onClick={close}>
+                    <XMarkIcon strokeWidth={1.7} />
+                  </HeaderButton>
                 </div>
               </div>
-            </div>
-
-            {showHistory ? (
-              <div className="flex-1 overflow-y-auto p-4 bg-gray-50 flex flex-col gap-2">
-                <h4 className="text-sm font-semibold text-gray-600 mb-2 px-2 uppercase tracking-wide">Your Conversations</h4>
-                {chatHistories.length === 0 ? (
-                  <p className="text-gray-500 p-4 text-center">No past conversations found.</p>
-                ) : (
-                  chatHistories.map(chat => (
-                    <button
-                      key={chat._id}
-                      onClick={() => loadChat(chat._id)}
-                      className="text-left w-full p-4 bg-white hover:bg-blue-50 border border-gray-100 rounded-xl shadow-sm hover:shadow transition-all duration-200 group"
-                    >
-                      <p className="font-medium text-gray-800 group-hover:text-blue-600 truncate">{chat.title}</p>
-                      <p className="text-xs text-gray-400 mt-1 flex items-center">
-                        <ClockIcon className="h-3 w-3 mr-1 inline" />
-                        {new Date(chat.lastUpdated).toLocaleDateString()} {new Date(chat.lastUpdated).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </p>
-                    </button>
-                  ))
-                )}
+              <div className="relative mt-3.5 flex min-h-7 items-center">
+                <ContextChip context={signedIn ? context : null} />
               </div>
+            </header>
+
+            {!signedIn ? (
+              <SignedOut next={pathname} needsRole={needsRole} />
+            ) : view === 'history' ? (
+              <HistoryView
+                status={chat.history.status}
+                chats={chat.history.chats}
+                activeId={chat.chatId}
+                openingId={chat.openingChat}
+                onOpen={openFromHistory}
+                onDelete={chat.deleteChat}
+                onRetry={() => void chat.loadHistory()}
+                onNew={newConversation}
+              />
             ) : (
               <>
-                {/* Suggested Questions */}
-                <div className="px-4 py-3 bg-gray-50 border-b overflow-x-auto">
-                  <div className="flex space-x-2">
-                    {suggestedQuestions.map((question, index) => (
-                      <button
-                        key={index}
-                        onClick={() => {
-                          setInput(question);
-                          setTimeout(() => inputRef.current?.focus(), 100);
-                        }}
-                       className="flex-shrink-0 px-4 py-2 text-sm font-medium text-gray-800 dark:text-gray-200 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-full hover:bg-gray-100 dark:hover:bg-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 transition shadow-sm hover:shadow"
-                      >
-                        {question}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Messages Container */}
-                <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                  {messages.map((message) => (
-                    <div
-                      key={message.id}
-                      className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                    >
-                      <div
-                        className={`max-w-[80%] rounded-2xl p-4 ${
-                          message.role === 'user'
-                            ? 'bg-blue-600 text-white rounded-br-none'
-                            : 'bg-gray-100 text-gray-800 rounded-bl-none'
-                        }`}
-                      >
-                        <div className="flex items-center mb-1">
-                          {message.role === 'assistant' ? (
-                            <div className="flex items-center space-x-2">
-                              <AcademicCapIcon className="h-4 w-4 text-purple-600" />
-                              <span className="text-xs font-medium">AI Assistant</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center space-x-2">
-                              <UserIcon className="h-4 w-4 text-blue-300" />
-                              <span className="text-xs font-medium text-blue-200">You</span>
-                            </div>
-                          )}
-                          <span className="text-xs opacity-75 ml-3">
-                            <ClockIcon className="h-3 w-3 inline mr-1" />
-                            {formatTime(message.timestamp)}
-                          </span>
-                        </div>
-                        <p className="whitespace-pre-wrap">{message.content}</p>
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* Loading Indicator */}
-                  {isLoading && (
-                    <div className="flex justify-start">
-                      <div className="max-w-[80%] rounded-2xl p-4 bg-gray-100 text-gray-800 rounded-bl-none">
-                        <div className="flex items-center space-x-2 mb-2">
-                          <AcademicCapIcon className="h-4 w-4 text-purple-600" />
-                          <span className="text-xs font-medium">AI Assistant</span>
-                        </div>
-                        <div className="flex space-x-1">
-                          <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce"></div>
-                          <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0.1s' }}></div>
-                          <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Error Message */}
-                  {error && (
-                    <div className="text-center p-3 bg-red-50 text-red-600 rounded-lg text-sm">
-                      {error}
-                    </div>
-                  )}
-
-                  <div ref={messagesEndRef} />
-                </div>
-
-                {/* Input Area */}
-                <div className="border-t p-4">
-                  <div className="relative">
-                    <textarea
-                      ref={inputRef}
-                      value={input}
-                      onChange={(e) => setInput(e.target.value)}
-                      onKeyPress={handleKeyPress}
-                      placeholder="Ask me anything about the course..."
-                      className="w-full p-4 pr-12 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 resize-none bg-white text-black placeholder:text-gray-500"
-                      rows={2}
-                      disabled={isLoading}
-                    />
-                    <button
-                      onClick={handleSendMessage}
-                      disabled={isLoading || !input.trim()}
-                      className={`absolute right-3 bottom-3 p-2 rounded-lg ${
-                        isLoading || !input.trim()
-                          ? 'bg-gray-300 cursor-not-allowed'
-                          : 'bg-blue-600 hover:bg-blue-700'
-                      } transition`}
-                    >
-                      <PaperAirplaneIcon className="h-5 w-5 text-white" />
-                    </button>
-                  </div>
-                  <p className="text-xs text-gray-500 mt-2 text-center">
-                    Powered by Google Gemini AI • Your conversations are private
-                  </p>
-                </div>
+                <Thread
+                  messages={chat.messages}
+                  busy={chat.busy}
+                  courseTitle={context?.courseTitle ?? null}
+                  suggestions={suggestionsFor(context)}
+                  onPick={(s) => chat.send(s.prompt, sendContext)}
+                  failure={chat.failure}
+                  onRetry={() => chat.retry(sendContext)}
+                  signInHref={signInHref}
+                />
+                <Composer
+                  ref={composer}
+                  value={draft}
+                  onChange={setDraft}
+                  onSend={submit}
+                  onStop={chat.stop}
+                  busy={chat.busy}
+                  placeholder={context?.courseTitle ? 'Ask about this course…' : 'Ask the tutor anything…'}
+                />
               </>
             )}
-          </div>
-        </div>
-      )}
+          </motion.section>
+        )}
+      </AnimatePresence>
     </>
   );
 }

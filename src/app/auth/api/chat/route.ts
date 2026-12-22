@@ -1,176 +1,317 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import { NextRequest, NextResponse } from "next/server";
-import jwt from 'jsonwebtoken';
+import mongoose, { isValidObjectId } from 'mongoose';
+import { NextResponse, type NextRequest } from 'next/server';
+import { requireAuth } from '@/app/lib/auth';
 import connectDB from '@/app/lib/db';
-import Chat from '@/app/model/Chat';
+import Chat, { type IMessage } from '@/app/model/Chat';
+import Course from '@/app/model/Course';
+import { chunkText, isAbortError, midStreamMessage, startTutorStream, TutorError } from './gemini';
+import {
+  buildContents,
+  chatTitle,
+  LIMITS,
+  loadCourseContext,
+  parseChatRequest,
+  rateLimit,
+  systemPrompt,
+  type ChatTurn,
+  type CourseContext,
+} from './tutor';
+
+// AI tutor conversations.
+//   GET    /auth/api/chat              → { success, chats: ChatSummary[] }   (the caller's recent chats)
+//   GET    /auth/api/chat?chatId=<id>  → { success, chat }                    (one of the caller's chats)
+//   POST   /auth/api/chat              → text/event-stream of `data: {...}` events:
+//            { text } chunks, then optionally { error }, then { done: true, chatId }
+//          body: { message, history?, chatId?, courseId?, materialId? }
+//   DELETE /auth/api/chat?chatId=<id>  → { success }
+// Every method requires a valid Bearer token; chats are always scoped to it.
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+
+function jsonError(status: number, error: string, headers?: HeadersInit) {
+  return NextResponse.json({ success: false, error, message: error }, { status, headers });
+}
+
+function userObjectId(id: string) {
+  return isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : null;
+}
 
 export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (auth.error) return auth.error;
+  const userId = userObjectId(auth.user.id);
+  if (!userId) return jsonError(401, 'Authentication required');
+
+  const chatId = req.nextUrl.searchParams.get('chatId');
+  if (chatId !== null && !isValidObjectId(chatId)) return jsonError(400, 'Invalid chatId');
+
   try {
     await connectDB();
-    const token = req.headers.get('Authorization')?.replace('Bearer ', '');
-    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key') as any;
-    const userId = decoded.userId || decoded.id;
+    if (chatId) {
+      const chat = await Chat.findOne({ _id: chatId, userId, isActive: true })
+        .select('title courseId messages lastUpdated')
+        .lean();
+      if (!chat) return jsonError(404, 'Conversation not found');
+      return NextResponse.json({
+        success: true,
+        chat: {
+          _id: String(chat._id),
+          title: chat.title ?? 'Conversation',
+          courseId: chat.courseId ? String(chat.courseId) : null,
+          lastUpdated: chat.lastUpdated,
+          messages: (chat.messages ?? []).map((m) => ({ role: m.role, content: m.content, timestamp: m.timestamp })),
+        },
+      });
+    }
 
-    const chats = await Chat.find({ userId, isActive: true })
-      .sort({ lastUpdated: -1 })
-      .limit(10); // Fetch top 10 recent chats
+    const rows = await Chat.aggregate<{
+      _id: mongoose.Types.ObjectId;
+      title?: string;
+      courseId?: mongoose.Types.ObjectId;
+      courseTitle?: string;
+      lastUpdated: Date;
+      messageCount: number;
+    }>([
+      { $match: { userId, isActive: true } },
+      { $sort: { lastUpdated: -1 } },
+      { $limit: 30 },
+      { $lookup: { from: Course.collection.name, localField: 'courseId', foreignField: '_id', as: 'course' } },
+      {
+        $project: {
+          title: 1,
+          courseId: 1,
+          lastUpdated: 1,
+          messageCount: { $size: { $ifNull: ['$messages', []] } },
+          courseTitle: { $arrayElemAt: ['$course.title', 0] },
+        },
+      },
+    ]);
 
-    return NextResponse.json({ success: true, chats });
+    return NextResponse.json({
+      success: true,
+      chats: rows.map((c) => ({
+        _id: String(c._id),
+        title: c.title || 'Conversation',
+        courseId: c.courseId ? String(c.courseId) : null,
+        courseTitle: c.courseTitle ?? null,
+        lastUpdated: c.lastUpdated,
+        messageCount: c.messageCount,
+      })),
+    });
   } catch (error) {
-    console.error('Error fetching chats:', error);
-    return NextResponse.json(
-      { error: 'Failed to fetch chats' },
-      { status: 500 }
-    );
+    console.error('[tutor] failed to load chats:', error instanceof Error ? error.message : error);
+    return jsonError(500, 'Failed to load conversations');
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (auth.error) return auth.error;
+  const userId = userObjectId(auth.user.id);
+  if (!userId) return jsonError(401, 'Authentication required');
+
+  const chatId = req.nextUrl.searchParams.get('chatId');
+  if (!chatId || !isValidObjectId(chatId)) return jsonError(400, 'Invalid chatId');
+
+  try {
+    await connectDB();
+    const result = await Chat.deleteOne({ _id: chatId, userId });
+    if (result.deletedCount === 0) return jsonError(404, 'Conversation not found');
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('[tutor] failed to delete chat:', error instanceof Error ? error.message : error);
+    return jsonError(500, 'Failed to delete conversation');
   }
 }
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (auth.error) return auth.error;
+  const { user } = auth;
+  const userId = userObjectId(user.id);
+  if (!userId) return jsonError(401, 'Authentication required');
+
+  // Route handlers have no body size limit of their own.
+  const declaredSize = Number(req.headers.get('content-length') ?? 0);
+  if (declaredSize > LIMITS.bodyBytes) return jsonError(413, 'Request is too large');
+  let body: unknown;
+  try {
+    const raw = await req.text();
+    if (raw.length > LIMITS.bodyBytes) return jsonError(413, 'Request is too large');
+    body = JSON.parse(raw);
+  } catch {
+    return jsonError(400, 'Invalid JSON body');
+  }
+  const parsed = parseChatRequest(body);
+  if ('error' in parsed) return jsonError(400, parsed.error);
+  const { message, chatId, materialId } = parsed;
+
+  const retryAfter = rateLimit(user.id);
+  if (retryAfter > 0) {
+    return jsonError(429, 'You are sending questions very quickly. Please wait a moment.', {
+      'Retry-After': String(retryAfter),
+    });
+  }
+
+  let history: ChatTurn[] = parsed.history;
+  let existingChatId: string | null = null;
+  let course: CourseContext | null = null;
+
   try {
     await connectDB();
-    const token = req.headers.get('Authorization')?.replace('Bearer ', '');
-    let userId = null;
-    
-    if (token) {
-      try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key') as any;
-        userId = decoded.userId || decoded.id;
-      } catch (err) {
-        console.error("JWT Verify Error", err);
+
+    // Continue a stored conversation only when it belongs to this user; its
+    // stored messages are the history. Anything else starts a new chat.
+    let storedCourseId: string | null = null;
+    if (chatId) {
+      const existing = await Chat.findOne({ _id: chatId, userId, isActive: true })
+        .select({ courseId: 1, messages: { $slice: -LIMITS.historyMessages } })
+        .lean();
+      if (existing) {
+        existingChatId = String(existing._id);
+        storedCourseId = existing.courseId ? String(existing.courseId) : null;
+        history = (existing.messages ?? []).map((m) => ({ role: m.role, content: m.content }));
       }
     }
 
-    const genAi = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
-    const data = await req.json();
-    const { messages, courseContent, chatId } = data;
-
-    if (!messages || !Array.isArray(messages)) {
-      return NextResponse.json(
-        { error: 'Messages are required and must be an array' },
-        { status: 400 }
-      );
-    }
-
-    const lastMessage = messages[messages.length - 1]?.content || 'Hello';
-    const prompt = `You are a helpful AI tutor for an online learning platform. 
-Be educational, patient, and explain concepts clearly.
-${courseContent ? `Course content context: ${courseContent}` : ''}
-
-Here is the conversation history:
-${messages.slice(0, -1).map((m: any) => `${m.role}: ${m.content}`).join('\n')}
-
-User says: "${lastMessage}"
-
-Respond as a helpful tutor:`;
-
-    // Step 1: List available models
-    let textModelName = 'gemini-1.5-flash'; // default
-    try {
-      const listRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${process.env.GEMINI_API_KEY}`
-      );
-      const modelsData = await listRes.json();
-      const availableModels = modelsData.models || [];
-      const textModel = availableModels.find((m: any) =>
-        m.name.includes("gemini") && !m.name.toLowerCase().includes("embedding")
-      );
-      if (textModel) textModelName = textModel.name;
-    } catch (err) {
-      console.error("Failed to list models, using default:", err);
-    }
-
-    const encoder = new TextEncoder();
-    
-    const stream = new ReadableStream({
-      async start(controller) {
-        let fullOutput = '';
-        
-        try {
-          const model = genAi.getGenerativeModel({ model: textModelName });
-          const resultStream = await model.generateContentStream(prompt);
-          
-          for await (const chunk of resultStream.stream) {
-            const chunkText = chunk.text();
-            fullOutput += chunkText;
-            
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify({ text: chunkText })}\n\n`)
-            );
-          }
-        } catch (err: any) {
-          console.error(`Model ${textModelName} stream failed:`, err.message);
-          // Fallback if failed
-          if (!fullOutput) {
-             const fallbackText = "I'm here to help you with your learning! What would you like to know about the course?";
-             fullOutput = fallbackText;
-             controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text: fallbackText })}\n\n`));
-          }
-        }
-
-        // Save to DB when the stream is fully finished
-        let savedChatId = chatId;
-        if (userId) {
-          try {
-            const assistantMessage = { role: 'assistant', content: fullOutput, timestamp: new Date() };
-            
-            if (chatId) {
-              const userMessage = messages[messages.length - 1];
-              await Chat.findByIdAndUpdate(chatId, {
-                $push: { messages: { $each: [
-                  { role: 'user', content: userMessage.content, timestamp: new Date() },
-                  assistantMessage
-                ]} },
-                lastUpdated: new Date()
-              });
-            } else {
-              const userMessage = messages[messages.length - 1];
-              const newChat = new Chat({
-                userId,
-                title: userMessage.content.substring(0, 30) + '...',
-                messages: [
-                   { role: 'user', content: userMessage.content, timestamp: new Date() },
-                   assistantMessage
-                ],
-                lastUpdated: new Date()
-              });
-              const saved = await newChat.save();
-              savedChatId = saved._id.toString();
-            }
-          } catch (dbErr) {
-            console.error("DB Save chat error:", dbErr);
-          }
-        }
-
-        // Send final chunk with the saved id
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ done: true, chatId: savedChatId })}\n\n`)
-        );
-        controller.close();
-      }
-    });
-
-    return new Response(stream, {
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-      },
-    });
-
-  } catch (error: any) {
-    console.error("Error generating content:", error);
-
-    return NextResponse.json(
-      {
-        message:
-          "I'm here to help you learn! What questions do you have about the course material?",
-        timestamp: new Date().toISOString(),
-        error: error.message,
-        note: "Using fallback response due to API error",
-      },
-      { status: 500 }
-    );
+    const courseId = parsed.courseId ?? storedCourseId;
+    if (courseId) course = await loadCourseContext(courseId, materialId, user);
+  } catch (error) {
+    console.error('[tutor] failed to prepare chat:', error instanceof Error ? error.message : error);
+    return jsonError(500, 'Could not start the conversation. Please try again.');
   }
+
+  let stream: Awaited<ReturnType<typeof startTutorStream>>;
+  try {
+    stream = await startTutorStream({
+      contents: buildContents(history, message),
+      systemInstruction: systemPrompt(course),
+      signal: req.signal,
+    });
+  } catch (error) {
+    if (isAbortError(error)) return new Response(null, { status: 499 });
+    const tutorError = error instanceof TutorError ? error : new TutorError('The AI tutor is unavailable right now.', 502);
+    return jsonError(tutorError.status, tutorError.message);
+  }
+
+  // The SDK also exposes an aggregated `response` promise; we only read the
+  // stream, so keep a failed aggregate from surfacing as an unhandled rejection.
+  stream.result.response.catch(() => undefined);
+
+  const encoder = new TextEncoder();
+  let cancelled = false;
+
+  const body$ = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (payload: Record<string, unknown>) => {
+        if (cancelled) return;
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+        } catch {
+          cancelled = true;
+        }
+      };
+
+      let answer = '';
+      let failure: string | null = null;
+      try {
+        for await (const chunk of stream.result.stream) {
+          if (cancelled) break;
+          const text = chunkText(chunk);
+          if (!text) continue;
+          answer += text;
+          send({ text });
+        }
+      } catch (error) {
+        if (isAbortError(error) || cancelled) {
+          cancelled = true;
+        } else {
+          failure = midStreamMessage(error);
+          if (!(error instanceof TutorError)) {
+            console.error(`[tutor] stream from "${stream.model}" failed:`, error instanceof Error ? error.message : error);
+          }
+        }
+      }
+
+      if (!answer && !failure && !cancelled) {
+        failure = "The tutor didn't return an answer. Try rephrasing your question.";
+      }
+
+      // Only complete answers are stored: failed or stopped exchanges are
+      // dropped, so a retry never duplicates the question in the history.
+      let savedChatId = existingChatId;
+      if (answer.trim() && !failure && !cancelled) {
+        try {
+          savedChatId = await saveExchange({ userId, chatId: existingChatId, courseId: course?.id ?? null, message, answer });
+        } catch (error) {
+          console.error('[tutor] failed to save chat:', error instanceof Error ? error.message : error);
+        }
+      }
+
+      if (failure) send({ error: failure });
+      send({ done: true, chatId: savedChatId });
+      if (!cancelled) {
+        try {
+          controller.close();
+        } catch {
+          /* already closed */
+        }
+      }
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+
+  return new Response(body$, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    },
+  });
+}
+
+async function saveExchange({
+  userId,
+  chatId,
+  courseId,
+  message,
+  answer,
+}: {
+  userId: mongoose.Types.ObjectId;
+  chatId: string | null;
+  courseId: string | null;
+  message: string;
+  answer: string;
+}): Promise<string> {
+  const now = new Date();
+  const messages: IMessage[] = [
+    { role: 'user', content: message, timestamp: now },
+    { role: 'assistant', content: answer, timestamp: new Date() },
+  ];
+
+  if (chatId) {
+    const updated = await Chat.findOneAndUpdate(
+      { _id: chatId, userId, isActive: true },
+      {
+        $push: { messages: { $each: messages, $slice: -LIMITS.storedMessages } },
+        $set: { lastUpdated: new Date() },
+      },
+      { projection: { _id: 1 } },
+    ).lean();
+    if (updated) return String(updated._id);
+  }
+
+  const created = await Chat.create({
+    userId,
+    ...(courseId ? { courseId } : {}),
+    title: chatTitle(message),
+    messages,
+    lastUpdated: new Date(),
+  });
+  return String(created._id);
 }
